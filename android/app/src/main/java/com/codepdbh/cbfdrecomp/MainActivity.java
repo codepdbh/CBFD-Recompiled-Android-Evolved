@@ -32,10 +32,13 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -409,7 +412,7 @@ public class MainActivity extends Activity {
 
     private List<ModInfo> listMods() {
         List<ModInfo> mods = new ArrayList<>();
-        // Code mods (.nrm) and texture packs (.rtz, RT64's).
+        // Code mods and texture packs, including GLideN64 caches converted on startup.
         File[] files = new File(gameFolder(), "mods").listFiles((dir, name) -> isModFile(name));
         if (files == null) {
             return mods;
@@ -420,6 +423,14 @@ public class MainActivity extends Activity {
             mod.file = file;
             mod.id = file.getName().substring(0, file.getName().lastIndexOf('.'));
             mod.name = mod.id;
+            if (isGliden64Pack(file.getName())) {
+                // The converter derives this id from the UTF-8 bytes of the pack's name.
+                mod.id = new String(mod.id.getBytes(StandardCharsets.UTF_8), StandardCharsets.ISO_8859_1)
+                    .replaceAll("[^A-Za-z0-9]", "_");
+                mod.description = "Pack de texturas de GLideN64";
+                mods.add(mod);
+                continue;
+            }
             mod.description = file.getName().endsWith(".rtz") ? "Pack de texturas" : "";
             try (ZipFile zip = new ZipFile(file)) {
                 ZipEntry entry = zip.getEntry("mod.json");
@@ -440,8 +451,12 @@ public class MainActivity extends Activity {
     }
 
     private static boolean isModFile(String name) {
-        String lower = name.toLowerCase();
-        return lower.endsWith(".nrm") || lower.endsWith(".rtz");
+        String lower = name.toLowerCase(Locale.ROOT);
+        return lower.endsWith(".nrm") || lower.endsWith(".rtz") || isGliden64Pack(name);
+    }
+
+    private static boolean isGliden64Pack(String name) {
+        return name.endsWith(".htc") || name.endsWith(".hts");
     }
 
     private File modsConfig() {
@@ -492,7 +507,7 @@ public class MainActivity extends Activity {
         Set<String> enabled = readEnabledMods();
         if (mods.isEmpty()) {
             TextView empty = new TextView(this);
-            empty.setText("No hay mods todavía. Añade mods (.nrm) o packs de texturas (.rtz) con el botón "
+            empty.setText("No hay mods todavía. Añade mods (.nrm) o packs de texturas (.rtz, .htc, .hts) con el botón "
                 + "de abajo, o cópialos a ConkerRecompiled/mods.");
             empty.setTextColor(Color.LTGRAY);
             list.addView(empty);
@@ -543,46 +558,61 @@ public class MainActivity extends Activity {
         startActivityForResult(intent, PICK_MODS);
     }
 
-    /** Copies the picked mods (.nrm) and texture packs (.rtz) into mods/ and turns them on. */
+    /** Copies the picked mods and texture packs into mods/ and turns them on. */
     private void importMods(List<Uri> uris) {
         busy = true;
         setButtonsEnabled(false);
         new Thread(() -> {
-            int added = 0;
+            Set<String> added = new LinkedHashSet<>();
             List<String> failed = new ArrayList<>();
             File modsFolder = new File(gameFolder(), "mods");
             for (Uri uri : uris) {
                 String name = displayName(uri);
-                if (name == null || !isModFile(name)) {
+                int extension = name == null ? -1 : name.lastIndexOf('.');
+                if (extension <= 0 || !new File(name).getName().equals(name)) {
                     failed.add(name != null ? name : uri.toString());
                     continue;
                 }
-                try (InputStream in = getContentResolver().openInputStream(uri);
-                     OutputStream out = new FileOutputStream(new File(modsFolder, name))) {
+                name = name.substring(0, extension) + name.substring(extension).toLowerCase(Locale.ROOT);
+                if (!isModFile(name)) {
+                    failed.add(name);
+                    continue;
+                }
+                File temp = null;
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
                     if (in == null) {
-                        throw new IOException();
+                        throw new IOException("No se pudo abrir el archivo");
                     }
-                    copy(in, out);
-                    added++;
+                    temp = File.createTempFile(".import-", ".tmp", modsFolder);
+                    try (OutputStream out = new FileOutputStream(temp)) {
+                        copy(in, out);
+                    }
+                    Files.move(temp.toPath(), new File(modsFolder, name).toPath(),
+                        StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                    added.add(name);
                 } catch (IOException e) {
                     failed.add(name);
+                } finally {
+                    if (temp != null) {
+                        temp.delete();
+                    }
                 }
             }
-            int count = added;
+            int count = added.size();
             runOnUiThread(() -> {
                 busy = false;
                 updateRomStatus();
                 // New mods start on.
                 Set<String> enabled = readEnabledMods();
                 for (ModInfo mod : listMods()) {
-                    if (!enabled.contains(mod.id) && mod.file.lastModified() > System.currentTimeMillis() - 60000) {
+                    if (added.contains(mod.file.getName())) {
                         enabled.add(mod.id);
                     }
                 }
                 writeEnabledMods(enabled);
                 String message = count + (count == 1 ? " mod añadido" : " mods añadidos");
                 if (!failed.isEmpty()) {
-                    message += ". No son .nrm ni .rtz: " + String.join(", ", failed);
+                    message += ". No se pudieron añadir: " + String.join(", ", failed);
                 }
                 Toast.makeText(this, message, Toast.LENGTH_LONG).show();
                 showMods();

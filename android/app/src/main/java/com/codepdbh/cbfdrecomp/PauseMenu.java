@@ -1,5 +1,6 @@
 package com.codepdbh.cbfdrecomp;
 
+import android.app.AlertDialog;
 import android.app.Dialog;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
@@ -28,6 +29,8 @@ final class PauseMenu {
 
     static native void nativeSetOption(String config, String option, int kind, double value);
     static native double nativeGetOption(String config, String option);
+    private static native int nativeStateSlotCount();
+    private static native void nativeRequestState(int slot, boolean load);
 
     private static final int ENUM = 0, NUMBER = 1;
 
@@ -106,7 +109,13 @@ final class PauseMenu {
         settings.addView(heading);
         settings.addView(qualityButtons());
         settings.addView(frameRateButtons());
-        settings.addView(slider("Volumen", "sound", "main_volume", 0, 100));
+        settings.addView(slider("Volumen general", "sound", "main_volume", 0, 100));
+        settings.addView(slider("Música", "sound", "music_volume", 0, 100));
+        settings.addView(slider("Efectos de sonido", "sound", "effects_volume", 0, 100));
+        settings.addView(slider("Voces", "sound", "speech_volume", 0, 100));
+        settings.addView(action("Modo de sonido", false, v -> chooseSoundMode()));
+        settings.addView(action("Guardar estado", false, v -> chooseStateSlot(false)));
+        settings.addView(action("Cargar estado", false, v -> chooseStateSlot(true)));
         settings.addView(slider("Transparencia de los botones", "general", "android_touch_opacity", 10, 100));
         settings.addView(toggle("Apuntar moviendo el teléfono (con R)", "general", "android_phone_gyro"));
         settings.addView(toggle("Vibrar con el juego", "general", "android_phone_rumble"));
@@ -116,6 +125,33 @@ final class PauseMenu {
         params.setMargins(dp(28), 0, 0, 0);
         root.addView(scroll, params);
         return root;
+    }
+
+    private void chooseSoundMode() {
+        String[] modes = { "Estéreo", "Mono", "Auriculares" };
+        new AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Modo de sonido")
+            .setSingleChoiceItems(modes, (int) nativeGetOption("sound", "sound_mode"), (dialog, mode) -> {
+                nativeSetOption("sound", "sound_mode", ENUM, mode);
+                dialog.dismiss();
+            })
+            .setNegativeButton("Cancelar", null)
+            .show();
+    }
+
+    private void chooseStateSlot(boolean load) {
+        String[] slots = new String[nativeStateSlotCount()];
+        for (int i = 0; i < slots.length; i++) {
+            slots[i] = "Ranura " + (i + 1);
+        }
+        new AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(load ? "Cargar estado" : "Guardar estado")
+            .setItems(slots, (dialog, index) -> {
+                close();
+                nativeRequestState(index + 1, load);
+            })
+            .setNegativeButton("Cancelar", null)
+            .show();
     }
 
     // Graphics quality, as on the settings screen: resolution, antialiasing and frame rate.

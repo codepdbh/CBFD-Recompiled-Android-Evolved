@@ -1,8 +1,16 @@
 diff --git a/librecomp/CMakeLists.txt b/librecomp/CMakeLists.txt
-index 716d48b..fed5660 100644
+index 716d48b..2b15ac1 100644
 --- a/librecomp/CMakeLists.txt
 +++ b/librecomp/CMakeLists.txt
-@@ -50,11 +50,13 @@ target_include_directories(librecomp PRIVATE
+@@ -30,6 +30,7 @@ add_library(librecomp STATIC
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/pi.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/print.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/recomp.cpp"
++    "${CMAKE_CURRENT_SOURCE_DIR}/src/save_states.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/rsp.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/sp.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/ultra_stubs.cpp"
+@@ -50,11 +51,13 @@ target_include_directories(librecomp PRIVATE
      "${CMAKE_CURRENT_SOURCE_DIR}/include/librecomp"
  )
  
@@ -22,10 +30,10 @@ index 716d48b..fed5660 100644
  if (WIN32)
      add_compile_definitions(NOMINMAX)
 diff --git a/librecomp/include/librecomp/addresses.hpp b/librecomp/include/librecomp/addresses.hpp
-index b1b50cb..1fd5a87 100644
+index b1b50cb..8388bcc 100644
 --- a/librecomp/include/librecomp/addresses.hpp
 +++ b/librecomp/include/librecomp/addresses.hpp
-@@ -8,8 +8,14 @@
+@@ -8,8 +8,16 @@
  namespace recomp {
      // 512GB (kseg0 size)
      constexpr size_t mem_size = 512ULL * 1024ULL * 1024ULL;
@@ -37,11 +45,13 @@ index b1b50cb..1fd5a87 100644
 +    // caught (the address wraps around the process's own).
 +    constexpr size_t allocation_size = mem_size;
 +#endif
++    // Reserved and never accessible on each side of it: a 16-bit offset's reach, rounded up to whole pages.
++    constexpr size_t rdram_guard = 64ULL * 1024ULL;
      // We need a place in rdram to hold the PI handles, so pick an address in extended rdram
      constexpr int32_t cart_handle = 0x80800000;
      constexpr int32_t drive_handle = (int32_t)(cart_handle + sizeof(OSPiHandle));
 diff --git a/librecomp/include/librecomp/game.hpp b/librecomp/include/librecomp/game.hpp
-index a4cf7e8..8bb9ad2 100644
+index a4cf7e8..a3af6d3 100644
 --- a/librecomp/include/librecomp/game.hpp
 +++ b/librecomp/include/librecomp/game.hpp
 @@ -38,6 +38,10 @@ namespace recomp {
@@ -55,6 +65,16 @@ index a4cf7e8..8bb9ad2 100644
          std::u8string stored_filename() const;
      };
      struct Version {
+@@ -93,6 +97,9 @@ namespace recomp {
+     bool is_rom_loaded();
+     void set_rom_contents(std::vector<uint8_t>&& new_rom);
+     std::span<const uint8_t> get_rom();
++    // The ROM as the recompiled code sees it: the game's decompression routine's, if it has one (its
++    // code uncompressed at the sections' ROM addresses), or the ROM as it is.
++    std::vector<uint8_t> get_code_rom();
+     void do_rom_read(uint8_t* rdram, gpr ram_address, uint32_t physical_addr, size_t num_bytes);
+     void do_rom_pio(uint8_t* rdram, gpr ram_address, uint32_t physical_addr);
+     const Version& get_project_version();
 diff --git a/librecomp/include/librecomp/mods.hpp b/librecomp/include/librecomp/mods.hpp
 index 37556bd..c12198c 100644
 --- a/librecomp/include/librecomp/mods.hpp
@@ -75,6 +95,89 @@ index 37556bd..c12198c 100644
      }
  };
  
+diff --git a/librecomp/include/librecomp/overlays.hpp b/librecomp/include/librecomp/overlays.hpp
+index 35703bd..3169003 100644
+--- a/librecomp/include/librecomp/overlays.hpp
++++ b/librecomp/include/librecomp/overlays.hpp
+@@ -45,6 +45,11 @@ namespace recomp {
+ 
+         void add_loaded_function(int32_t ram_addr, recomp_func_t* func);
+ 
++        // The loaded function that holds an address: where it's loaded, where it is in the ROM, and its
++        // size. False if no loaded section has a function there. (For save states, which follow a
++        // thread's calls through the game's code.)
++        bool find_loaded_function(uint32_t vram, uint32_t& func_vram, uint32_t& func_rom, uint32_t& func_size);
++
+         struct BasePatchedFunction {
+             size_t patch_section;
+             size_t function_index;
+diff --git a/librecomp/include/librecomp/save_states.hpp b/librecomp/include/librecomp/save_states.hpp
+new file mode 100644
+index 0000000..d5483be
+--- /dev/null
++++ b/librecomp/include/librecomp/save_states.hpp
+@@ -0,0 +1,61 @@
++#ifndef __RECOMP_SAVE_STATES_HPP__
++#define __RECOMP_SAVE_STATES_HPP__
++
++// Save states: a whole state of the game, as bytes (ultramodern/save_states.hpp tells how a save state
++// of a recompiled game works). The game library adds to ultramodern's parts each thread's registers
++// and the game's memory (the N64's 8MB; the mods' memory past it isn't in a state).
++//
++// Both are only called from ultramodern's idle callback (ultramodern::save_states::set_idle_callback),
++// while every game thread but the idle one waits, and once ultramodern::save_states::is_quiet().
++
++#include <cstdint>
++#include <span>
++#include <string>
++#include <vector>
++
++namespace recomp {
++namespace save_states {
++
++// The game's memory in a state: the N64's 8MB.
++constexpr uint32_t game_memory_size = 8 * 1024 * 1024;
++
++// Takes a state. False, with why, if it can't be taken now (try again at a later idle moment).
++bool capture(uint8_t* rdram, std::vector<uint8_t>& out, std::string& error);
++
++enum class LoadResult {
++    // Loaded: the game goes on from the state at the next event.
++    Loaded,
++    // The game's threads don't all wait where they waited in the state (so it can't be loaded now;
++    // maybe at a later idle moment, as the game gets to the same point): why in the error.
++    NotNow,
++    // Not a state, or one from another version of the program: it can never be loaded.
++    Invalid,
++};
++
++// Checks a state, and loads it if it can be loaded now.
++LoadResult restore(uint8_t* rdram, std::span<const uint8_t> data, std::string& error);
++
++// A state from elsewhere (a netplay host's): whether it can be loaded without reaching past the game's
++// memory, as far as its own parts go. The layout must be this one, with no more threads and timers than a game
++// has, and every thread's integer registers (and hi, lo) must hold 32-bit values sign-extended, as the game's
++// code makes them: the recompiled code adds a register to the game memory's base to load and store, so one
++// with other high bits would reach anywhere. (The game memory itself is any 8MB: the game's code reaches at
++// most 4GB and a 16-bit offset from its base with what it loads from there, and that's all reserved; the native
++// pointers OSThreads hold are only followed if they're this run's threads', ultramodern's known_context.) False,
++// with why, if not; restore still checks the rest.
++bool check_untrusted(std::span<const uint8_t> data, std::string& error);
++
++// Whether a state was taken by this build of the program. In this build, a state loads where each
++// thread waits in the same native calls (its signature) and the same calls through the game's code.
++// From another build, only the game's code is checked (the native calls are that build's), so it
++// loads as long as that build's game code is the same where its threads wait.
++bool same_build(std::span<const uint8_t> data);
++
++// What a state holds about where its threads wait, for a log: one line a thread.
++std::string describe_threads(uint8_t* rdram, std::span<const uint8_t> data);
++std::string describe_current_threads(uint8_t* rdram);
++
++} // namespace save_states
++} // namespace recomp
++
++#endif
 diff --git a/librecomp/src/mods.cpp b/librecomp/src/mods.cpp
 index 0f7de83..3d4712b 100644
 --- a/librecomp/src/mods.cpp
@@ -172,6 +275,38 @@ index 0f7de83..3d4712b 100644
  #else
  #   error "Unsupported architecture"
  #endif
+diff --git a/librecomp/src/overlays.cpp b/librecomp/src/overlays.cpp
+index 8c8e5d1..274c56a 100644
+--- a/librecomp/src/overlays.cpp
++++ b/librecomp/src/overlays.cpp
+@@ -185,6 +185,27 @@ void recomp::overlays::read_patch_data(uint8_t* rdram, gpr patch_data_address) {
+     }
+ }
+ 
++bool recomp::overlays::find_loaded_function(uint32_t vram, uint32_t& func_vram, uint32_t& func_rom, uint32_t& func_size) {
++    for (const LoadedSection& loaded : loaded_sections) {
++        const SectionTableEntry& section = sections_info.code_sections[loaded.section_table_index];
++        const uint32_t base = (uint32_t)loaded.loaded_ram_addr;
++        const uint32_t offset = vram - base;
++        if (offset >= section.size) {
++            continue;
++        }
++        for (size_t i = 0; i < section.num_funcs; i++) {
++            const FuncEntry& func = section.funcs[i];
++            if (offset >= func.offset && offset < func.offset + func.rom_size) {
++                func_vram = base + func.offset;
++                func_rom = section.rom_addr + func.offset;
++                func_size = func.rom_size;
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
+ extern "C" void load_overlays(uint32_t rom, int32_t ram_addr, uint32_t size) {
+     // Search for the first section that's included in the loaded rom range
+     // Sections were sorted by `init_overlays` so we can use the bounds functions
 diff --git a/librecomp/src/pi.cpp b/librecomp/src/pi.cpp
 index 43509ba..39b4a99 100644
 --- a/librecomp/src/pi.cpp
@@ -243,10 +378,18 @@ index 43509ba..39b4a99 100644
      ctx->r2 = 0;
  }
 diff --git a/librecomp/src/recomp.cpp b/librecomp/src/recomp.cpp
-index 850689d..dfb013f 100644
+index 850689d..b9484b9 100644
 --- a/librecomp/src/recomp.cpp
 +++ b/librecomp/src/recomp.cpp
-@@ -166,6 +166,14 @@ bool check_hash(const std::vector<uint8_t>& rom_data, uint64_t expected_hash) {
+@@ -21,6 +21,7 @@
+ #include "xxHash/xxh3.h"
+ #include "ultramodern/ultramodern.hpp"
+ #include "ultramodern/error_handling.hpp"
++#include "ultramodern/save_states.hpp"
+ #include "librecomp/addresses.hpp"
+ #include "librecomp/mods.hpp"
+ #include "recompiler/live_recompiler.h"
+@@ -166,6 +167,14 @@ bool check_hash(const std::vector<uint8_t>& rom_data, uint64_t expected_hash) {
      return calculated_hash == expected_hash;
  }
  
@@ -261,7 +404,7 @@ index 850689d..dfb013f 100644
  static std::vector<uint8_t> read_file(const std::filesystem::path& path) {
      std::vector<uint8_t> ret;
  
-@@ -197,7 +205,7 @@ bool write_file(const std::filesystem::path& path, const std::vector<uint8_t>& d
+@@ -197,7 +206,7 @@ bool write_file(const std::filesystem::path& path, const std::vector<uint8_t>& d
  bool check_stored_rom(const recomp::GameEntry& game_entry) {
      std::vector stored_rom_data = read_file(config_path / game_entry.stored_filename());
  
@@ -270,7 +413,7 @@ index 850689d..dfb013f 100644
          // Incorrect hash, remove the stored ROM file if it exists.
          std::filesystem::remove(config_path / game_entry.stored_filename());
          return false;
-@@ -229,7 +237,7 @@ bool recomp::load_stored_rom(const std::u8string& game_id) {
+@@ -229,7 +238,7 @@ bool recomp::load_stored_rom(const std::u8string& game_id) {
      
      std::vector<uint8_t> stored_rom_data = read_file(config_path / find_it->second.stored_filename());
  
@@ -279,7 +422,7 @@ index 850689d..dfb013f 100644
          // The ROM no longer has the right hash, delete it.
          std::filesystem::remove(config_path / find_it->second.stored_filename());
          return false;
-@@ -390,7 +398,7 @@ recomp::RomValidationError recomp::select_rom(const std::filesystem::path& rom_p
+@@ -390,7 +399,7 @@ recomp::RomValidationError recomp::select_rom(const std::filesystem::path& rom_p
              break;
      }
  
@@ -288,7 +431,34 @@ index 850689d..dfb013f 100644
          const std::string_view name{ reinterpret_cast<const char*>(rom_data.data()) + 0x20, game_entry.internal_name.size()};
          if (name == game_entry.internal_name) {
              return recomp::RomValidationError::IncorrectVersion;
-@@ -929,7 +937,13 @@ void recomp::start(const recomp::Configuration& cfg) {
+@@ -487,6 +496,9 @@ void run_thread_function(uint8_t* rdram, uint64_t addr, uint64_t sp, uint64_t ar
+         game_entry.thread_create_callback(rdram, &ctx);
+     }
+ 
++    // The thread's registers, for save states (save_states.hpp): they live here as long as it runs.
++    ultramodern::save_states::set_thread_game_context(&ctx);
++
+     recomp_func_t* func = get_function(addr);
+     func(rdram, &ctx);
+ }
+@@ -528,6 +540,16 @@ std::u8string recomp::current_game_id() {
+     return current_game.value();
+ };
+ 
++std::vector<uint8_t> recomp::get_code_rom() {
++    auto find_it = game_roms.find(current_game_id());
++    const recomp::GameEntry& game_entry = find_it->second;
++    if (game_entry.decompression_routine != nullptr) {
++        return game_entry.decompression_routine(recomp::get_rom());
++    }
++    const std::span<const uint8_t> rom = recomp::get_rom();
++    return std::vector<uint8_t>(rom.begin(), rom.end());
++}
++
+ std::string recomp::current_mod_game_id() {
+     auto find_it = game_roms.find(current_game_id());
+     const recomp::GameEntry& game_entry = find_it->second;
+@@ -929,31 +951,44 @@ void recomp::start(const recomp::Configuration& cfg) {
      ultramodern::set_message_queue_control(cfg.message_queue_control);
  
      recomp::mods::initialize_mods();
@@ -302,11 +472,592 @@ index 850689d..dfb013f 100644
  
      // Allocate rdram without comitting it. Use a platform-specific virtual allocation function
      // that initializes to zero. Protect the region above the memory size to catch accesses to invalid addresses.
++    // A guard of rdram_guard on each side too: a load or store adds a signed 16-bit offset to a 32-bit address,
++    // which can reach that far past either end of the 4GB (a game memory from elsewhere, a netplay host's state,
++    // can't touch the program's own memory beside it).
+     uint8_t* rdram;
++    uint8_t* allocation;
+     bool alloc_failed;
+ #ifdef _WIN32
+-    rdram = reinterpret_cast<uint8_t*>(VirtualAlloc(nullptr, allocation_size, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS));
++    allocation = reinterpret_cast<uint8_t*>(VirtualAlloc(nullptr, allocation_size + 2 * rdram_guard, MEM_RESERVE, PAGE_NOACCESS));
++    rdram = allocation + rdram_guard;
+     DWORD old_protect = 0;
+-    alloc_failed = (rdram == nullptr);
++    alloc_failed = (allocation == nullptr);
+     if (!alloc_failed) {
+-        // VirtualProtect returns 0 on failure.
+-        alloc_failed = (VirtualProtect(rdram, mem_size, PAGE_READWRITE, &old_protect) == 0);
++        // VirtualAlloc returns null on failure.
++        alloc_failed = (VirtualAlloc(rdram, allocation_size, MEM_COMMIT, PAGE_NOACCESS) == nullptr) ||
++            (VirtualProtect(rdram, mem_size, PAGE_READWRITE, &old_protect) == 0);
+         if (alloc_failed) {
+-            VirtualFree(rdram, 0, MEM_RELEASE);
++            VirtualFree(allocation, 0, MEM_RELEASE);
+         }
+     }
+ #else
+-    rdram = (uint8_t*)mmap(NULL, allocation_size, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
+-    alloc_failed = rdram == reinterpret_cast<uint8_t*>(MAP_FAILED);
++    allocation = (uint8_t*)mmap(NULL, allocation_size + 2 * rdram_guard, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
++    alloc_failed = allocation == reinterpret_cast<uint8_t*>(MAP_FAILED);
++    rdram = allocation + rdram_guard;
+     if (!alloc_failed) {
+         // mprotect returns -1 on failure.
+         alloc_failed = (mprotect(rdram, mem_size, PROT_READ | PROT_WRITE) == -1);
+         if (alloc_failed) {
+-            munmap(rdram, allocation_size);
++            munmap(allocation, allocation_size + 2 * rdram_guard);
+         }
+     }
+ #endif
+@@ -995,18 +1030,10 @@ void recomp::start(const recomp::Configuration& cfg) {
+     ultramodern::join_event_threads();
+     ultramodern::join_thread_cleaner_thread();
+     ultramodern::join_saving_thread();
++    ultramodern::join_timer_thread();
+     
+-    // Free rdram.
+-    bool free_failed;
+-#ifdef _WIN32
+-    // VirtualFree returns zero on failure.
+-    free_failed = (VirtualFree(rdram, 0, MEM_RELEASE) == 0);
+-#else
+-    // munmap returns -1 on failure.
+-    free_failed = (munmap(rdram, allocation_size) == -1);
+-#endif
+-
+-    if (free_failed) {
+-        printf("Failed to free rdram\n");
+-    }
++    // Game memory is left as it is, for the process's end to free: the game's own threads (not joined: they're
++    // blocked in the game's code, or about to run it) may still read it as the process ends, and freeing it
++    // first made quitting crash in them now and then.
++    (void)allocation;
+ }
+diff --git a/librecomp/src/save_states.cpp b/librecomp/src/save_states.cpp
+new file mode 100644
+index 0000000..db75227
+--- /dev/null
++++ b/librecomp/src/save_states.cpp
+@@ -0,0 +1,499 @@
++// Save states: a whole state of the game, as bytes (see librecomp/save_states.hpp, and
++// ultramodern/save_states.hpp for how a save state of a recompiled game works).
++//
++// The layout (in the program's byte order, little-endian on every platform it's built for):
++//   "RCST", the layout's version (u32), the program's fingerprint (u64: which build took it)
++//   the threads: their count (u32), then for each, its OSThread (i32), its id (i32), where it waits
++//     (its signature, u64, where it is in the game's code, u64, and its depth, u32), whether it has
++//     registers (u32), and if so its registers: r0-r31, f0-f31, hi and lo (u64 each), the status
++//     register and the float mode (u32)
++//   the clock and the timers: the game's clock (u64), osSetTime's offset (i64), the running timers'
++//     count (u32) and their OSTimers (i32 each)
++//   the VI and the events (ultramodern::save_states::EventState, as it's laid out)
++//   the timeline (ultramodern::save_states::TimelineState, as it's laid out) and the RSP's data memory
++//     (4KB: an audio task's microcode keeps some of its state there for the next); both from layout 4,
++//     which reads layout 3's states too
++//   the game's memory: its size (u32), then the memory as the program holds it
++
++#include <algorithm>
++#include <cinttypes>
++#include <cstdio>
++#include <cstddef>
++#include <cstring>
++
++#include "recomp.h"
++#include "librecomp/save_states.hpp"
++#include "ultramodern/ultramodern.hpp"
++#include "ultramodern/save_states.hpp"
++#include "librecomp/game.hpp"
++#include "librecomp/overlays.hpp"
++#include "librecomp/rsp.hpp"
++
++namespace {
++    constexpr char magic[4] = { 'R', 'C', 'S', 'T' };
++    constexpr uint32_t layout_version = 4;
++    // The oldest layout this one reads (3 has no timeline or RSP memory).
++    constexpr uint32_t oldest_layout_version = 3;
++    // librecomp/rsp.hpp's dmem.
++    constexpr size_t rsp_dmem_size = 0x1000;
++
++    struct Registers {
++        uint64_t gpr[32];
++        uint64_t fpr[32];
++        uint64_t hi, lo;
++        uint32_t status_reg;
++        uint32_t mips3_float_mode;
++    };
++
++    void read_registers(const recomp_context* ctx, Registers& out) {
++        const gpr* r = &ctx->r0;
++        const fpr* f = &ctx->f0;
++        for (int i = 0; i < 32; i++) {
++            out.gpr[i] = r[i];
++            out.fpr[i] = f[i].u64;
++        }
++        out.hi = ctx->hi;
++        out.lo = ctx->lo;
++        out.status_reg = ctx->status_reg;
++        out.mips3_float_mode = ctx->mips3_float_mode;
++    }
++
++    void write_registers(recomp_context* ctx, const Registers& in) {
++        gpr* r = &ctx->r0;
++        fpr* f = &ctx->f0;
++        for (int i = 0; i < 32; i++) {
++            r[i] = in.gpr[i];
++            f[i].u64 = in.fpr[i];
++        }
++        ctx->hi = in.hi;
++        ctx->lo = in.lo;
++        ctx->status_reg = in.status_reg;
++        ctx->mips3_float_mode = (uint8_t)in.mips3_float_mode;
++        // f_odd points into the context itself, at the odd float registers' half the float mode uses
++        // (as cop0_status_write sets it).
++        ctx->f_odd = ctx->mips3_float_mode ? &ctx->f1.u32l : &ctx->f0.u32h;
++    }
++
++    struct Writer {
++        std::vector<uint8_t>& out;
++        template <typename T> void put(const T& value) {
++            const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&value);
++            out.insert(out.end(), bytes, bytes + sizeof(T));
++        }
++        void put_bytes(const void* data, size_t size) {
++            const uint8_t* bytes = static_cast<const uint8_t*>(data);
++            out.insert(out.end(), bytes, bytes + size);
++        }
++    };
++
++    struct Reader {
++        std::span<const uint8_t> data;
++        size_t at = 0;
++        bool ok = true;
++        template <typename T> T get() {
++            T value{};
++            if (at + sizeof(T) > data.size()) {
++                ok = false;
++                return value;
++            }
++            std::memcpy(&value, data.data() + at, sizeof(T));
++            at += sizeof(T);
++            return value;
++        }
++        const uint8_t* get_bytes(size_t size) {
++            if (at + size > data.size()) {
++                ok = false;
++                return nullptr;
++            }
++            const uint8_t* bytes = data.data() + at;
++            at += size;
++            return bytes;
++        }
++    };
++
++    struct SavedThread {
++        int32_t thread;
++        int32_t id;
++        uint64_t signature;
++        uint64_t game_signature;
++        uint32_t depth;
++        bool has_registers;
++        Registers registers;
++    };
++
++    // This build's fingerprint (ultramodern::save_states::program_fingerprint, with a function of the
++    // game library's).
++    uint64_t fingerprint() {
++        return ultramodern::save_states::program_fingerprint(reinterpret_cast<uintptr_t>(&recomp::save_states::capture));
++    }
++
++    struct ParsedState {
++        uint64_t fingerprint = 0;
++        std::vector<SavedThread> threads;
++        ultramodern::save_states::TimerState timers;
++        ultramodern::save_states::EventState events;
++        bool has_timeline = false;
++        ultramodern::save_states::TimelineState timeline{};
++        const uint8_t* rsp_dmem = nullptr;
++        const uint8_t* memory = nullptr;
++        uint32_t memory_size = 0;
++    };
++
++    bool parse(std::span<const uint8_t> data, ParsedState& out, std::string& error) {
++        Reader in{ data };
++        const uint8_t* head = in.get_bytes(sizeof(magic));
++        if (head == nullptr || std::memcmp(head, magic, sizeof(magic)) != 0) {
++            error = "it isn't a save state";
++            return false;
++        }
++        const uint32_t version = in.get<uint32_t>();
++        if (version < oldest_layout_version || version > layout_version) {
++            error = "it was saved by another version of the program (its layout is " + std::to_string(version) + ")";
++            return false;
++        }
++        out.fingerprint = in.get<uint64_t>();
++        const uint32_t thread_count = in.get<uint32_t>();
++        for (uint32_t i = 0; i < thread_count && in.ok; i++) {
++            SavedThread thread{};
++            thread.thread = in.get<int32_t>();
++            thread.id = in.get<int32_t>();
++            thread.signature = in.get<uint64_t>();
++            thread.game_signature = in.get<uint64_t>();
++            thread.depth = in.get<uint32_t>();
++            thread.has_registers = in.get<uint32_t>() != 0;
++            if (thread.has_registers) {
++                thread.registers = in.get<Registers>();
++            }
++            out.threads.push_back(thread);
++        }
++        out.timers.now = in.get<uint64_t>();
++        out.timers.ostime_offset = in.get<int64_t>();
++        const uint32_t timer_count = in.get<uint32_t>();
++        for (uint32_t i = 0; i < timer_count && in.ok; i++) {
++            out.timers.active.push_back(in.get<int32_t>());
++        }
++        out.events = in.get<ultramodern::save_states::EventState>();
++        if (version >= 4) {
++            out.has_timeline = true;
++            out.timeline = in.get<ultramodern::save_states::TimelineState>();
++            out.rsp_dmem = in.get_bytes(rsp_dmem_size);
++        }
++        out.memory_size = in.get<uint32_t>();
++        out.memory = in.get_bytes(out.memory_size);
++        if (!in.ok || out.memory_size != recomp::save_states::game_memory_size) {
++            error = "it's cut short or damaged";
++            return false;
++        }
++        return true;
++    }
++
++    // --- Where a thread is in the game's code ---
++    //
++    // A thread's native call stack only fits the build of the program it was taken in, but what has to
++    // match for a state to load is where each thread is in the game's own code: after a load, each
++    // thread goes on in the program's code as it is (its native stack is never put back), with the
++    // state's registers and memory. So that's checked too, the same way in every build: the thread's
++    // calls through the game's code, as a MIPS debugger walks them. N64Recomp sets $ra at each call
++    // (as the CPU does), so a waiting thread's $ra is the return address of the call it waits in. The
++    // function that holds it (from the section table) has a prologue that makes its stack frame
++    // (addiu sp, sp, -size) and stores $ra in it (sw or sd ra, offset(sp)): that $ra is its caller's
++    // return address, and its stack frame ends where its caller's starts. The walk goes on to the first
++    // function without such a prologue (a thread's entry, or hand-written code). The instructions are
++    // read from the ROM as the recompiled code sees it (the game's decompression routine's).
++
++    const std::vector<uint8_t>& code_rom() {
++        static const std::vector<uint8_t> rom = recomp::get_code_rom();
++        return rom;
++    }
++
++    bool read_code(uint32_t rom_addr, uint32_t& word) {
++        const std::vector<uint8_t>& rom = code_rom();
++        if ((size_t)rom_addr + 4 > rom.size()) {
++            return false;
++        }
++        word = ((uint32_t)rom[rom_addr] << 24) | ((uint32_t)rom[rom_addr + 1] << 16) | ((uint32_t)rom[rom_addr + 2] << 8) | rom[rom_addr + 3];
++        return true;
++    }
++
++    struct GameHash {
++        uint64_t value = 0xCBF29CE484222325ull;
++        void add(uint32_t word) {
++            for (int i = 0; i < 4; i++) {
++                value ^= word & 0xFF;
++                value *= 0x100000001B3ull;
++                word >>= 8;
++            }
++        }
++    };
++
++    uint64_t game_signature(uint8_t* rdram, const ultramodern::save_states::ThreadInfo& thread) {
++        GameHash hash;
++        // How it waits, and the wait's own values (as in its native signature).
++        hash.add((uint32_t)thread.kind);
++        for (uint32_t arg : thread.args) {
++            hash.add(arg);
++        }
++        if (thread.game_context == nullptr) {
++            return hash.value;
++        }
++        const recomp_context* ctx = static_cast<const recomp_context*>(thread.game_context);
++        uint32_t ra = (uint32_t)ctx->r31;
++        uint32_t sp = (uint32_t)ctx->r29;
++        constexpr uint32_t memory_start = 0x80000000u;
++        constexpr uint32_t memory_end = 0x80000000u + recomp::save_states::game_memory_size;
++        for (int depth = 0; depth < 64; depth++) {
++            hash.add(ra);
++            hash.add(sp);
++            // The call is two instructions before its return address.
++            uint32_t func_vram, func_rom, func_size;
++            if (!recomp::overlays::find_loaded_function(ra - 8, func_vram, func_rom, func_size)) {
++                break;
++            }
++            // The prologue, up to the call.
++            int32_t frame_size = 0;
++            int32_t ra_offset = -1;
++            const uint32_t count = std::min<uint32_t>((ra - 8 - func_vram) / 4, 64);
++            for (uint32_t i = 0; i < count; i++) {
++                uint32_t word;
++                if (!read_code(func_rom + i * 4, word)) {
++                    break;
++                }
++                const int16_t immediate = (int16_t)(word & 0xFFFF);
++                if ((word >> 16) == 0x27BD && immediate < 0 && frame_size == 0) {
++                    frame_size = -immediate; // addiu sp, sp, -size
++                }
++                else if ((word >> 16) == 0xAFBF && ra_offset < 0) {
++                    ra_offset = immediate; // sw ra, offset(sp)
++                }
++                else if ((word >> 16) == 0xFFBF && ra_offset < 0) {
++                    ra_offset = immediate + 4; // sd ra, offset(sp): its low word, the address
++                }
++            }
++            if (frame_size == 0 || ra_offset < 0) {
++                break;
++            }
++            const uint32_t saved_at = sp + (uint32_t)ra_offset;
++            if (saved_at < memory_start || saved_at + 4 > memory_end) {
++                break;
++            }
++            ra = (uint32_t)MEM_W(0, (gpr)(int32_t)saved_at);
++            sp += (uint32_t)frame_size;
++            if (ra == 0) {
++                break;
++            }
++        }
++        return hash.value;
++    }
++
++    std::string describe(const char* label, int32_t thread, int32_t id, uint64_t signature, uint64_t game, uint32_t depth) {
++        char line[200];
++        std::snprintf(line, sizeof(line), "%s thread %d (0x%08X): waits at %016" PRIX64 " (%u frames), in the game's code at %016" PRIX64 "\n",
++            label, id, (uint32_t)thread, signature, depth, game);
++        return line;
++    }
++}
++
++bool recomp::save_states::capture(uint8_t* rdram, std::vector<uint8_t>& out, std::string& error) {
++    using namespace ultramodern::save_states;
++    if (!ultramodern::thread_queue_empty(rdram, ultramodern::running_queue)) {
++        error = "a thread is about to run";
++        return false;
++    }
++
++    out.clear();
++    out.reserve(game_memory_size + 4096);
++    Writer w{ out };
++    w.put_bytes(magic, sizeof(magic));
++    w.put(layout_version);
++    w.put(fingerprint());
++
++    // The timer thread is held from here on, so no timer runs out (and no timer in game memory
++    // changes) while the state is taken.
++    lock_timers();
++    if (!is_quiet()) {
++        unlock_timers();
++        error = "the game is busy (an RSP task or an event is on its way)";
++        return false;
++    }
++
++    const std::vector<ThreadInfo> threads = get_threads(rdram);
++    w.put((uint32_t)threads.size());
++    for (const ThreadInfo& thread : threads) {
++        w.put((int32_t)thread.thread);
++        w.put((int32_t)thread.id);
++        w.put(thread.signature);
++        w.put(game_signature(rdram, thread));
++        w.put(thread.depth);
++        w.put((uint32_t)(thread.game_context != nullptr ? 1 : 0));
++        if (thread.game_context != nullptr) {
++            Registers registers{};
++            read_registers(static_cast<const recomp_context*>(thread.game_context), registers);
++            w.put(registers);
++        }
++    }
++
++    const TimerState timers = get_timer_state();
++    w.put(timers.now);
++    w.put(timers.ostime_offset);
++    w.put((uint32_t)timers.active.size());
++    for (PTR(OSTimer) timer : timers.active) {
++        w.put((int32_t)timer);
++    }
++
++    w.put(get_event_state(rdram));
++    w.put(get_timeline_state());
++    w.put_bytes(dmem, rsp_dmem_size);
++
++    w.put(game_memory_size);
++    const size_t memory_at = out.size();
++    w.put_bytes(rdram, game_memory_size);
++    // Each thread's OSThread holds its native context (this run's address, of no use elsewhere, which a state sent to
++    // another machine shouldn't tell): blank in the state, and put back on a load (restore_thread_link).
++    for (const ThreadInfo& thread : threads) {
++        const uint32_t offset = (uint32_t)thread.thread - 0x80000000u + (uint32_t)offsetof(OSThread, context);
++        if (offset + sizeof(UltraThreadContext*) <= game_memory_size) {
++            std::memset(out.data() + memory_at + offset, 0, sizeof(UltraThreadContext*));
++        }
++    }
++
++    unlock_timers();
++    return true;
++}
++
++recomp::save_states::LoadResult recomp::save_states::restore(uint8_t* rdram, std::span<const uint8_t> data, std::string& error) {
++    using namespace ultramodern::save_states;
++    ParsedState state;
++    if (!parse(data, state, error)) {
++        return LoadResult::Invalid;
++    }
++    if (!ultramodern::thread_queue_empty(rdram, ultramodern::running_queue)) {
++        error = "a thread is about to run";
++        return LoadResult::NotNow;
++    }
++
++    // Every thread has to wait where it waited in the state: the same threads, each in the same calls
++    // through the game's code, and with registers if it had them (it had started running).
++    const bool built_here = state.fingerprint == fingerprint();
++    const std::vector<ThreadInfo> threads = get_threads(rdram);
++    if (threads.size() != state.threads.size()) {
++        error = "the game has " + std::to_string(threads.size()) + " threads, the state " + std::to_string(state.threads.size());
++        return LoadResult::NotNow;
++    }
++    for (const SavedThread& saved : state.threads) {
++        const ThreadInfo* current = nullptr;
++        for (const ThreadInfo& thread : threads) {
++            if (thread.thread == saved.thread) {
++                current = &thread;
++            }
++        }
++        if (current == nullptr) {
++            error = "thread " + std::to_string(saved.id) + " of the state isn't running";
++            return LoadResult::NotNow;
++        }
++        // In the same build, the native call stack too (a stricter check of the same thing).
++        if ((current->game_context != nullptr) != saved.has_registers ||
++            game_signature(rdram, *current) != saved.game_signature ||
++            (built_here && current->signature != saved.signature)) {
++            error = "thread " + std::to_string(saved.id) + " waits somewhere else than in the state";
++            return LoadResult::NotNow;
++        }
++    }
++
++    lock_timers();
++    if (!is_quiet()) {
++        unlock_timers();
++        error = "the game is busy (an RSP task or an event is on its way)";
++        return LoadResult::NotNow;
++    }
++
++    // The game's memory, then what in it points at the program: each OSThread's native context.
++    std::memcpy(rdram, state.memory, state.memory_size);
++    for (const SavedThread& saved : state.threads) {
++        restore_thread_link(rdram, saved.thread);
++    }
++    // Each thread's registers, into the context it waits with.
++    for (const SavedThread& saved : state.threads) {
++        if (!saved.has_registers) {
++            continue;
++        }
++        for (const ThreadInfo& thread : threads) {
++            if (thread.thread == saved.thread) {
++                write_registers(static_cast<recomp_context*>(thread.game_context), saved.registers);
++            }
++        }
++    }
++    set_timer_state(state.timers);
++    set_event_state(rdram, state.events);
++    set_timeline_state(state.has_timeline ? &state.timeline : nullptr, state.timers.now);
++    if (state.rsp_dmem != nullptr) {
++        std::memcpy(dmem, state.rsp_dmem, rsp_dmem_size);
++    }
++    unlock_timers();
++
++    // The events that came in for the state that was replaced.
++    drop_external_messages();
++    return LoadResult::Loaded;
++}
++
++bool recomp::save_states::check_untrusted(std::span<const uint8_t> data, std::string& error) {
++    // More than any game makes (the N64's libultra threads and the game's own), and than its timers.
++    constexpr size_t most_threads = 64;
++    constexpr size_t most_timers = 256;
++    ParsedState state;
++    if (!parse(data, state, error)) {
++        return false;
++    }
++    Reader in{ data };
++    in.get_bytes(sizeof(magic));
++    if (in.get<uint32_t>() != layout_version) {
++        error = "it isn't this version's layout";
++        return false;
++    }
++    if (state.threads.size() > most_threads || state.timers.active.size() > most_timers) {
++        error = "it has more threads or timers than a game has";
++        return false;
++    }
++    auto sign_extended = [](uint64_t value) { return value == (uint64_t)(int64_t)(int32_t)(uint32_t)value; };
++    for (const SavedThread& thread : state.threads) {
++        if (!thread.has_registers) {
++            continue;
++        }
++        const Registers& r = thread.registers;
++        bool fits = r.gpr[0] == 0 && sign_extended(r.hi) && sign_extended(r.lo) && r.mips3_float_mode <= 1;
++        for (int i = 1; i < 32 && fits; i++) {
++            fits = sign_extended(r.gpr[i]);
++        }
++        if (!fits) {
++            error = "thread " + std::to_string(thread.id) + "'s registers aren't the game code's";
++            return false;
++        }
++    }
++    return true;
++}
++
++bool recomp::save_states::same_build(std::span<const uint8_t> data) {
++    ParsedState state;
++    std::string error;
++    return parse(data, state, error) && state.fingerprint == fingerprint();
++}
++
++std::string recomp::save_states::describe_threads(uint8_t* rdram, std::span<const uint8_t> data) {
++    ParsedState state;
++    std::string error;
++    if (!parse(data, state, error)) {
++        return error + "\n";
++    }
++    std::string out;
++    for (const SavedThread& saved : state.threads) {
++        out += describe("state's", saved.thread, saved.id, saved.signature, saved.game_signature, saved.depth);
++    }
++    return out;
++}
++
++std::string recomp::save_states::describe_current_threads(uint8_t* rdram) {
++    std::string out;
++    for (const ultramodern::save_states::ThreadInfo& thread : ultramodern::save_states::get_threads(rdram)) {
++        out += describe("game's", thread.thread, thread.id, thread.signature, game_signature(rdram, thread), thread.depth);
++    }
++    return out;
++}
 diff --git a/ultramodern/CMakeLists.txt b/ultramodern/CMakeLists.txt
-index 5593172..70d4706 100644
+index 5593172..83e0733 100644
 --- a/ultramodern/CMakeLists.txt
 +++ b/ultramodern/CMakeLists.txt
-@@ -30,11 +30,13 @@ target_include_directories(ultramodern PUBLIC
+@@ -15,10 +15,12 @@ add_library(ultramodern STATIC
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/misc_ultra.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/renderer_context.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/rsp.cpp"
++    "${CMAKE_CURRENT_SOURCE_DIR}/src/save_states.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/scheduling.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/task_win32.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/threadqueue.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/threads.cpp"
++    "${CMAKE_CURRENT_SOURCE_DIR}/src/timeline.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/timer.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/ultrainit.cpp"
+ )
+@@ -30,11 +32,13 @@ target_include_directories(ultramodern PUBLIC
      "${PROJECT_SOURCE_DIR}/../thirdparty/sse2neon"
  )
  
@@ -325,11 +1076,357 @@ index 5593172..70d4706 100644
  
  if (WIN32)
      add_compile_definitions(NOMINMAX)
+diff --git a/ultramodern/include/ultramodern/input.hpp b/ultramodern/include/ultramodern/input.hpp
+index 1dab1b8..22f09df 100644
+--- a/ultramodern/include/ultramodern/input.hpp
++++ b/ultramodern/include/ultramodern/input.hpp
+@@ -57,6 +57,20 @@ namespace ultramodern {
+         };
+ 
+         void set_callbacks(const callbacks_t& callbacks);
++
++        // Called by osContGetReadData once it has filled in every controller's pad, as the game will read
++        // them (the N64's own values, after the analog sticks are converted), on the game thread that
++        // reads them. The host can see or replace what the game gets, e.g. to record and replay a game's
++        // inputs. `pads` points to MAXCONTROLLERS pads: those past what the game reads (osContSetCh) and
++        // controllers that didn't respond have a nonzero err_no.
++        struct Pad {
++            uint16_t button;
++            int8_t stick_x;
++            int8_t stick_y;
++            uint8_t err_no;
++        };
++        using read_data_callback_t = void(Pad* pads, int count);
++        void set_read_data_callback(read_data_callback_t* callback);
+     }
+ }
+ 
+diff --git a/ultramodern/include/ultramodern/renderer_context.hpp b/ultramodern/include/ultramodern/renderer_context.hpp
+index d60c4ec..6069a4c 100644
+--- a/ultramodern/include/ultramodern/renderer_context.hpp
++++ b/ultramodern/include/ultramodern/renderer_context.hpp
+@@ -86,6 +86,8 @@ namespace ultramodern {
+                 virtual void send_dl(const OSTask* task) = 0;
+                 virtual void send_dummy_workload(uint32_t fb_address) = 0;
+                 virtual void update_screen() = 0;
++                // Presents the last frame again, while the game gives none (the timeline waits).
++                virtual void present_again() {}
+                 virtual void shutdown() = 0;
+                 virtual uint32_t get_display_framerate() const = 0;
+                 virtual float get_resolution_scale() const = 0;
+diff --git a/ultramodern/include/ultramodern/save_states.hpp b/ultramodern/include/ultramodern/save_states.hpp
+new file mode 100644
+index 0000000..557af80
+--- /dev/null
++++ b/ultramodern/include/ultramodern/save_states.hpp
+@@ -0,0 +1,204 @@
++#ifndef __ULTRAMODERN_SAVE_STATES_HPP__
++#define __ULTRAMODERN_SAVE_STATES_HPP__
++
++// Save states: the parts of a save state that ultramodern holds.
++//
++// Why a recompiled game is hard to save: in an emulator the whole console is data (memory and the
++// CPU's registers), so a save state is a copy of it. Here each of the game's threads runs as a real
++// thread of the program, and where a thread is in the game's code (which function called which) is
++// held on that thread's own native stack, which can't be written to a file or rebuilt from one.
++//
++// How it's done anyway: the game's threads take turns (only one runs at a time, as on the N64). A
++// thread waiting at the same place in the same calls each time is in a known state there, whatever
++// its native stack holds: its registers (the recompiled code's context, which the game library owns)
++// and the game's memory are all that change between one wait and the next. So a state is taken at a
++// safe point, a moment when every game thread but the one running waits, and the running one is at a
++// known call too: the idle thread (the lowest priority one) in pause_self, which only runs when all
++// the others wait, or any thread as it checks a message queue (osRecvMesg, waiting or not) with no
++// other thread ready to run (a game that polls a queue may never let the idle thread run). It's
++// loaded at a safe point where every thread is where it was when the state was taken. Each thread's
++// place is told by its signature: the native call stack it waits (or runs) in, as offsets into the
++// program (so it's the same each run of the same build), hashed with the wait's own values.
++//
++// What ultramodern holds and saves here, besides each thread's signature:
++//   - the clock (osGetTime, osGetCount and the timers run on it), set back or forward on loading so
++//     the game's own times (timers' deadlines, timestamps it keeps) stay right;
++//   - the timers that are running (the list is the runtime's; the timers are in game memory);
++//   - the VI's state (the video mode, the framebuffers, the retrace message and its rate) and the
++//     queues that the SP, DP, AI and SI events are sent to.
++// The game library (librecomp) adds each thread's registers and the game's memory.
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++#include "ultra64.h"
++
++struct UltraThreadContext;
++
++namespace ultramodern {
++namespace save_states {
++
++// --- Threads ---
++
++// How a thread waits (each holds different native frames).
++enum class WaitKind : uint32_t {
++    None,
++    // In osRecvMesg for an empty queue, or osSendMesg to a full one.
++    Receive,
++    Send,
++    // Ready to run, but a higher priority thread runs.
++    Preempted,
++    // Created but not started, or stopped (osStopThread).
++    Stopped,
++    // Running at a safe point: the idle thread in pause_self, or a thread in osRecvMesg.
++    Idle,
++    ReceiveRunning,
++};
++
++struct ThreadInfo {
++    PTR(OSThread) thread;
++    OSId id;
++    // The game library's context for the thread (its registers), or null if the thread hasn't
++    // started running game code yet.
++    void* game_context;
++    // Where the thread waits (the hash of its native call stack, as offsets into the program), and
++    // how many of the stack's frames are in the program. 0 if it hasn't waited yet.
++    uint64_t signature;
++    uint32_t depth;
++    // The wait's kind and its own values (the queue, the message or where it goes, the flags).
++    WaitKind kind;
++    uint32_t args[3];
++};
++
++// From the game library, on the thread, before it runs the thread's game code: the thread's context.
++void set_thread_game_context(void* game_context);
++
++// The game's threads, in the order they were created. Only meaningful while no thread is running
++// game code, as in the idle callback.
++std::vector<ThreadInfo> get_threads(RDRAM_ARG1);
++
++// Puts a thread's native context back into its OSThread (in game memory, which a load overwrote).
++void restore_thread_link(RDRAM_ARG PTR(OSThread) thread);
++
++// Tells this build of the program from others (a state's signatures only fit the build that took it):
++// where some functions are in the program, its size, and the caller's own function (extra).
++uint64_t program_fingerprint(uintptr_t extra);
++
++// --- Safe points ---
++
++// Called on the running game thread at each safe point (see above) while set_safe_points_wanted(true):
++// the idle thread in pause_self before it waits for the next event, or a thread checking a message
++// queue before it does. Only then is the running thread's signature taken (it's a walk of its stack,
++// and a game can check a queue thousands of times a second).
++using safe_point_callback_t = void (*)(RDRAM_ARG1);
++void set_safe_point_callback(safe_point_callback_t callback);
++void set_safe_points_wanted(bool wanted);
++
++// Called by the idle thread (pause_self) as it gets to run, and by osRecvMesg (with its queue, where
++// the message goes, and its flags) when no other thread is ready to run.
++void on_idle(RDRAM_ARG1);
++void on_receive(RDRAM_ARG PTR(OSMesgQueue) mq, PTR(OSMesg) msg, int32_t flags);
++
++// Whether nothing is on its way to the game: no RSP task running or queued, no event message waiting
++// to be handed to the game, no timer change waiting for the timer thread. A state is only taken (or
++// loaded) then, as none of that is in a state.
++bool is_quiet();
++
++// After a load: drops the event messages that came in meanwhile (they were for the state that was
++// replaced, and the next VI starts the loaded one off).
++void drop_external_messages();
++
++// --- The clock and the timers ---
++
++struct TimerState {
++    // The game's clock (osGetCount's ticks) when the state was taken.
++    uint64_t now;
++    // osSetTime's offset.
++    int64_t ostime_offset;
++    // The running timers (the OSTimers in game memory).
++    std::vector<PTR(OSTimer)> active;
++};
++
++// The timer thread is held while the state is taken or loaded (it reads and writes the timers in game
++// memory), from lock_timers until unlock_timers.
++void lock_timers();
++void unlock_timers();
++// Between lock_timers and unlock_timers.
++TimerState get_timer_state();
++void set_timer_state(const TimerState& state);
++
++// --- The VI and the events ---
++
++struct ViStateData {
++    PTR(OSViMode) mode;
++    PTR(void) framebuffer;
++    PTR(OSMesgQueue) mq;
++    OSMesg msg;
++    uint32_t state;
++    uint32_t control;
++    int32_t retrace_count;
++};
++
++struct EventState {
++    ViStateData vi[2];
++    int32_t vi_cur_state;
++    int32_t vi_field;
++    int32_t remaining_retraces;
++    PTR(OSMesgQueue) sp_mq, dp_mq, ai_mq, si_mq;
++    OSMesg sp_msg, dp_msg, ai_msg, si_msg;
++};
++
++EventState get_event_state(RDRAM_ARG1);
++void set_event_state(RDRAM_ARG const EventState& state);
++
++// --- The timeline (deterministic mode, timeline.hpp) ---
++
++// In deterministic mode a state is only taken and loaded at a delivery point (the idle thread in
++// pause_self), not also in osRecvMesg: the timeline is then between two deliveries.
++struct TimelineState {
++    // Whether the state was taken in deterministic mode (if not, the rest is 0).
++    uint32_t deterministic;
++    uint32_t unused0;   // 0: the padding the layout had, named so the saved bytes are always the same
++    // The time of the last delivery, the next VI's number, and the graphics tasks whose DP done is due
++    // at the next VI.
++    uint64_t now;
++    uint64_t next_vi;
++    uint32_t dp_due;
++    uint32_t unused1;   // 0, as unused0
++};
++
++TimelineState get_timeline_state();
++// `state` is null for a state that has none (taken by an older layout): in deterministic mode the
++// timeline then starts again from the state's clock, `clock`.
++void set_timeline_state(const TimelineState* state, uint64_t clock);
++
++// For is_quiet: an RSP task was handed to the RSP (or the renderer), or finished (once its last
++// message has been sent).
++void task_submitted();
++void task_finished();
++
++// --- Inside ultramodern ---
++
++// threads.cpp: a thread made by osCreateThread, and once it's ended.
++void register_thread(UltraThreadContext* context, PTR(OSThread) thread);
++void unregister_thread(UltraThreadContext* context);
++// threads.cpp: `context`, from an OSThread in game memory, if it's a game thread's (else null). Game memory can come
++// from elsewhere (a loaded state, a netplay host's), so its native pointers aren't followed unless they're one.
++UltraThreadContext* known_context(UltraThreadContext* context);
++// threads.cpp: on the thread, as it starts.
++void set_current_thread(UltraThreadContext* context);
++// threads.cpp: on the thread, just before it waits (to be resumed, started, or for the next event).
++void record_wait(UltraThreadContext* context, WaitKind kind);
++// mesgqueue.cpp: on the thread, just before a message queue wait: its kind and the values its native
++// frames hold (taken up by the next record_wait).
++void note_wait(WaitKind kind, uint32_t a, uint32_t b, uint32_t c);
++// mesgqueue.cpp: the event messages waiting to be handed to the game.
++size_t external_message_count();
++// timer.cpp: osSetTimer and osStopTimer calls the timer thread hasn't taken up yet.
++int32_t timer_actions_pending();
++
++} // namespace save_states
++} // namespace ultramodern
++
++#endif
+diff --git a/ultramodern/include/ultramodern/timeline.hpp b/ultramodern/include/ultramodern/timeline.hpp
+new file mode 100644
+index 0000000..a0ffef6
+--- /dev/null
++++ b/ultramodern/include/ultramodern/timeline.hpp
+@@ -0,0 +1,72 @@
++#ifndef __ULTRAMODERN_TIMELINE_HPP__
++#define __ULTRAMODERN_TIMELINE_HPP__
++
++#include <cstdint>
++
++#include "ultra64.h"
++
++// Deterministic mode, for replays and netplay: the game runs on a virtual timeline instead of the
++// time, so the same inputs give the same game however fast the host is.
++//
++// Game code takes no virtual time. Events (VIs, timers, DP done) are delivered only at delivery
++// points, when the game is idle (every game thread waits): there virtual time moves straight to the
++// next event. No host thread posts to the game: the VI and timer threads stop, the audio task runs on
++// the game thread that starts it, and the graphics thread only reports that it's done. The game's
++// clock (osGetCount, osGetTime) is the timeline's time, plus a step each time the game reads it.
++namespace ultramodern {
++    namespace timeline {
++        // Turns deterministic mode on, for good: call it before the game starts. `fast` doesn't wait for
++        // real time to reach each event (headless replays).
++        void enable(bool fast);
++        bool enabled();
++        // While on, the timeline doesn't wait for real time either, as `fast`: a game that fell behind (netplay,
++        // behind the other players) catches up. Once off, it's paced again from where it is (any game thread).
++        void set_catching_up(bool on);
++        // Paces the game `us` microseconds later from now on: it runs that much behind where it would have been,
++        // as a netplay machine that's ahead of the others slows down to them (time sync). Taken at the next
++        // paced delivery (not while catching up or replaying). Any thread.
++        void pace_later(uint32_t us);
++        // Replaying: the game plays again what it has played already (netplay's rollback, after loading a state),
++        // up to `ticks`, the time it had reached (delivery_time() before the load). Till the timeline passes it,
++        // it doesn't wait for real time, a load doesn't move its pacing (it's paced on from where it was before
++        // going back), and nothing is shown or heard again: the graphics tasks aren't drawn, the VIs show no
++        // frame, and the sound isn't played. Then it's off by itself; 0 turns it off. On a game thread.
++        void set_replay_until(uint64_t ticks);
++        uint64_t replay_until();    // 0 when not replaying
++        bool replaying();
++        // The time of the last delivery (ticks): the time on the game's side between delivery points, as
++        // events have reached the game. Unlike the game's clock, reading it doesn't move it. On a game
++        // thread.
++        uint64_t delivery_time();
++        // Random sleeps of up to `max_us` microseconds at OS calls and in the graphics thread, to show
++        // anything that still depends on how fast the host is (a test; 0 is off).
++        void set_jitter(uint32_t max_us);
++        void jitter();
++        // At each OS call that hands over messages (send, jam, receive), on a game thread: counts them
++        // (and jitters).
++        void os_call();
++
++        // A delivery point, on a game thread: delivers the events due next, in order, until one wakes a
++        // thread (`until_woken`), or (not `until_woken`) for at most `max_ticks` of virtual time.
++        void deliver(RDRAM_ARG bool until_woken, uint64_t max_ticks);
++    }
++
++    // The timeline's pieces in the runtime's other files.
++    namespace timeline_parts {
++        // timer.cpp
++        void clock_enable();
++        void clock_advance_to(uint64_t ticks);
++        bool timers_next_deadline(RDRAM_ARG uint64_t& deadline);
++        void timers_fire_due(RDRAM_ARG uint64_t ticks);
++        // events.cpp
++        void vi_take_over();
++        void vi_deliver(RDRAM_ARG1);
++        void dp_deliver();
++        // Save states: the graphics tasks whose DP done is due, and setting it on a load (with no task
++        // in flight).
++        uint32_t dp_due();
++        void set_dp_due(uint32_t count);
++    }
++}
++
++#endif
 diff --git a/ultramodern/include/ultramodern/ultramodern.hpp b/ultramodern/include/ultramodern/ultramodern.hpp
-index 46aea61..d04ad78 100644
+index 46aea61..f02b2fe 100644
 --- a/ultramodern/include/ultramodern/ultramodern.hpp
 +++ b/ultramodern/include/ultramodern/ultramodern.hpp
-@@ -96,6 +96,9 @@ enum class ThreadPriority {
+@@ -25,6 +25,19 @@ struct UltraThreadContext {
+     std::thread host_thread;
+     moodycamel::LightweightSemaphore running;
+     moodycamel::LightweightSemaphore initialized;
++    // Save states (save_states.hpp): the thread's OSThread, the game library's context for it (its
++    // registers), and where it last waited (its native call stack, hashed, and the stack's depth).
++    PTR(OSThread) self = NULLPTR;
++    void* game_context = nullptr;
++    uint64_t wait_signature = 0;
++    uint32_t wait_depth = 0;
++    // How it waits (ultramodern::save_states::WaitKind) and the wait's own values, held in its native
++    // frames (the queue, the message or where it goes, the flags): part of the signature. A message
++    // queue wait notes them just before it waits.
++    uint32_t wait_kind = 0;
++    uint32_t wait_args[3] = {};
++    uint32_t noted_kind = 0;
++    uint32_t noted_args[3] = {};
+ };
+ 
+ namespace ultramodern {
+@@ -96,6 +109,9 @@ enum class ThreadPriority {
  void set_native_thread_name(const std::string& name);
  void set_native_thread_priority(ThreadPriority pri);
  PTR(OSThread) this_thread();
@@ -339,11 +1436,862 @@ index 46aea61..d04ad78 100644
  void set_entrypoint_thread();
  bool is_entrypoint_thread();
  bool is_game_thread();
+@@ -148,6 +164,7 @@ void quit();
+ void join_event_threads();
+ void join_thread_cleaner_thread();
+ void join_saving_thread();
++void join_timer_thread();
+ 
+ void set_audio_callbacks(const audio_callbacks_t& callbacks);
+ 
+diff --git a/ultramodern/src/events.cpp b/ultramodern/src/events.cpp
+index 17d7a47..47d1957 100644
+--- a/ultramodern/src/events.cpp
++++ b/ultramodern/src/events.cpp
+@@ -17,6 +17,8 @@
+ 
+ #include "ultramodern/rsp.hpp"
+ #include "ultramodern/renderer_context.hpp"
++#include "ultramodern/save_states.hpp"
++#include "ultramodern/timeline.hpp"
+ 
+ static ultramodern::events::callbacks_t events_callbacks{};
+ 
+@@ -39,7 +41,10 @@ struct DummyWorkloadAction {
+     int32_t fb_address;
+ };
+ 
+-using Action = std::variant<SpTaskAction, ScreenUpdateAction, UpdateConfigAction, DummyWorkloadAction>;
++// The last frame shown again (the timeline has stopped).
++struct PresentAgainAction {};
++
++using Action = std::variant<SpTaskAction, ScreenUpdateAction, UpdateConfigAction, DummyWorkloadAction, PresentAgainAction>;
+ 
+ struct ViState {
+     const OSViMode* mode = nullptr;
+@@ -184,6 +189,96 @@ extern moodycamel::LightweightSemaphore graphics_shutdown_ready;
+ 
+ void set_dummy_vi(bool odd);
+ 
++// The VIs left until the next retrace message (the VI thread's; saved in save states).
++static std::atomic_int remaining_retraces = 1;
++
++// Deterministic mode (timeline.hpp): set once the VI thread has stopped for good, and the graphics
++// tasks submitted and finished (for DP done, which the timeline delivers).
++static std::atomic_bool vi_thread_stopped = false;
++// When the timeline last gave a VI (steady clock, ns), for the VI thread to see it has stopped, and whether a
++// PresentAgainAction is queued (one at a time: a slow present mustn't pile them up).
++static std::atomic<int64_t> last_timeline_vi = 0;
++static std::atomic_bool present_again_queued = false;
++static std::atomic<uint64_t> gfx_tasks_submitted = 0;
++static std::atomic<uint64_t> gfx_tasks_finished = 0;
++static uint64_t gfx_tasks_delivered = 0;
++
++void sp_complete();
++void dp_complete();
++extern std::atomic_bool exited;
++
++void ultramodern::timeline_parts::vi_take_over() {
++    using namespace std::chrono_literals;
++    // The VI thread stops between two VIs, never partway through one.
++    while (!vi_thread_stopped) {
++        std::this_thread::sleep_for(1ms);
++    }
++    // The first VI state, as if no VI had been: the dummy VIs before the game started differ in number.
++    std::lock_guard lock{ events_context.message_mutex };
++    events_context.vi.cur_state = 0;
++    events_context.vi.field = 0;
++    events_context.vi.states[0] = ViState{};
++    events_context.vi.states[1] = ViState{};
++    remaining_retraces = 1;
++}
++
++// A VI on the timeline: what the VI thread does at each once the game has started.
++void ultramodern::timeline_parts::vi_deliver(RDRAM_ARG1) {
++    // Nothing once the game is quitting (the VI thread stops then too).
++    if (exited) {
++        return;
++    }
++    last_timeline_vi = std::chrono::steady_clock::now().time_since_epoch().count();
++    // Replaying (timeline.hpp): no frame is shown, and the host's VI work waits for the game to be back.
++    const bool replaying = ultramodern::timeline::replaying();
++    {
++        std::lock_guard lock{ events_context.message_mutex };
++        if (!replaying) {
++            events_context.action_queue.enqueue(ScreenUpdateAction{ events_context.vi.regs });
++        }
++        events_context.vi.update_vi();
++        remaining_retraces--;
++        ViState* cur_state = events_context.vi.get_cur_state();
++        if (remaining_retraces == 0) {
++            if (cur_state->mq != NULLPTR) {
++                ultramodern::enqueue_external_message_src(cur_state->mq, cur_state->msg, false, ultramodern::EventMessageSource::Vi);
++            }
++            remaining_retraces = cur_state->retrace_count;
++        }
++        if (events_context.ai.mq != NULLPTR) {
++            ultramodern::enqueue_external_message_src(events_context.ai.mq, events_context.ai.msg, false, ultramodern::EventMessageSource::Ai);
++        }
++    }
++    if (events_callbacks.vi_callback != nullptr && !replaying) {
++        events_callbacks.vi_callback();
++    }
++}
++
++uint32_t ultramodern::timeline_parts::dp_due() {
++    return (uint32_t)(gfx_tasks_submitted.load() - gfx_tasks_delivered);
++}
++
++void ultramodern::timeline_parts::set_dp_due(uint32_t count) {
++    // Those of the game that was running count as delivered; the state's are due (the renderer never
++    // had their display lists, so a frame isn't drawn).
++    gfx_tasks_delivered = gfx_tasks_submitted.load();
++    gfx_tasks_submitted = gfx_tasks_delivered + count;
++    gfx_tasks_finished = gfx_tasks_delivered + count;
++}
++
++// DP done for every graphics task submitted, once the renderer has finished them all.
++void ultramodern::timeline_parts::dp_deliver() {
++    using namespace std::chrono_literals;
++    const uint64_t submitted = gfx_tasks_submitted.load();
++    // (Not once quitting: the graphics thread may have stopped.)
++    while ((gfx_tasks_finished.load() < submitted) && !exited) {
++        std::this_thread::sleep_for(100us);
++    }
++    for (; gfx_tasks_delivered < submitted; gfx_tasks_delivered++) {
++        dp_complete();
++    }
++}
++
+ void vi_thread_func() {
+     ultramodern::set_native_thread_name("VI Thread");
+     // This thread should be prioritized over every other thread in the application, as it's what allows
+@@ -191,8 +286,6 @@ void vi_thread_func() {
+     ultramodern::set_native_thread_priority(ultramodern::ThreadPriority::Critical);
+     using namespace std::chrono_literals;
+ 
+-    int remaining_retraces = 1;
+-
+     while (!exited) {
+         // Determine the next VI time (more accurate than adding 16ms each VI interrupt)
+         auto next = ultramodern::get_start() + (total_vis * 1000000us) / (60 * ultramodern::get_speed_multiplier());
+@@ -210,6 +303,22 @@ void vi_thread_func() {
+             next = std::chrono::high_resolution_clock::now();
+         }
+         ultramodern::sleep_until(next);
++        // In deterministic mode the timeline has the VIs. While it gives none for a moment (the game waits: a
++        // netplay read waiting for the others), the last frame is shown again every so often, so what the host
++        // draws over the game (its UI, its menus) still changes. Nothing of the game's is drawn anew.
++        if (ultramodern::timeline::enabled()) {
++            vi_thread_stopped = true;
++            static int64_t last_again = 0;
++            const int64_t now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
++            const int64_t last_vi = last_timeline_vi.load();
++            if (ultramodern::is_game_started() && last_vi != 0 && now_ns - last_vi > 100'000'000 &&
++                now_ns - last_again > 50'000'000 && !exited && !present_again_queued.exchange(true)) {
++                events_context.action_queue.enqueue(PresentAgainAction{});
++                last_again = now_ns;
++            }
++            ultramodern::sleep_milliseconds(16);
++            continue;
++        }
+         auto time_now = ultramodern::time_since_start();
+         // Calculate how many VIs have passed
+         uint64_t new_total_vis = (time_now * (60 * ultramodern::get_speed_multiplier()) / 1000ms) + 1;
+@@ -295,6 +404,7 @@ void task_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_r
+ 
+         // Tell the game that the RSP has completed
+         sp_complete();
++        ultramodern::save_states::task_finished();
+     }
+ }
+ 
+@@ -364,11 +474,16 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
+         if (events_context.action_queue.wait_dequeue_timed(action, 1ms)) {
+             // Determine the action type and act on it
+             if (const auto* task_action = std::get_if<SpTaskAction>(&action)) {
++                const bool deterministic = ultramodern::timeline::enabled();
+                 // Tell the game that the RSP completed instantly. This will allow it to queue other task types, but it won't
+                 // start another graphics task until the RDP is also complete. Games usually preserve the RSP inputs until the RDP
+                 // is finished as well, so sending this early shouldn't be an issue in most cases.
+                 // If this causes issues then the logic can be replaced with responding to yield requests.
+-                sp_complete();
++                // (In deterministic mode the game thread that submitted it has.)
++                if (!deterministic) {
++                    sp_complete();
++                }
++                ultramodern::timeline::jitter();
+                 ultramodern::measure_input_latency();
+ 
+                 PTR(u64) displaylist = task_action->task.t.data_ptr;
+@@ -378,7 +493,14 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
+                 renderer_context->send_dl(&task_action->task);
+                 [[maybe_unused]] auto renderer_end = std::chrono::high_resolution_clock::now();
+ 
+-                dp_complete();
++                if (deterministic) {
++                    // The timeline delivers DP done, at the next VI.
++                    gfx_tasks_finished++;
++                }
++                else {
++                    dp_complete();
++                }
++                ultramodern::save_states::task_finished();
+                 // TODO hook the parsed event up to the actual parsing point when a callback is added to RT64.
+                 ultramodern::extensions::on_displaylist_parsed(displaylist);
+                 ultramodern::extensions::on_displaylist_completed(displaylist);
+@@ -400,6 +522,10 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
+             else if (const auto* dummy_workload_action = std::get_if<DummyWorkloadAction>(&action)) {
+                 renderer_context->send_dummy_workload(dummy_workload_action->fb_address);
+             }
++            else if (std::holds_alternative<PresentAgainAction>(action)) {
++                renderer_context->present_again();
++                present_again_queued = false;
++            }
+         }
+     }
+ 
+@@ -565,6 +691,40 @@ extern "C" PTR(void) osViGetCurrentFramebuffer() {
+ void ultramodern::submit_rsp_task(RDRAM_ARG PTR(OSTask) task_) {
+     OSTask* task = TO_PTR(OSTask, task_);
+ 
++    // Counted until its last message is sent, for save states (save_states.hpp).
++    ultramodern::save_states::task_submitted();
++
++    if (ultramodern::timeline::enabled()) {
++        // In deterministic mode no host thread posts to the game. A graphics task's SP done is posted
++        // here (the RSP completes instantly, as the graphics thread says otherwise), and its DP done
++        // by the timeline once the renderer is done. Other tasks (audio) run here, on the game thread.
++        if (task->t.type == M_GFXTASK) {
++            gfx_tasks_submitted++;
++            sp_complete();
++            if (ultramodern::timeline::replaying()) {
++                // Not drawn: done as it's submitted (the renderer never writes the game's memory).
++                PTR(u64) displaylist = task->t.data_ptr;
++                ultramodern::extensions::on_displaylist_submitted(displaylist);
++                gfx_tasks_finished++;
++                ultramodern::save_states::task_finished();
++                ultramodern::extensions::on_displaylist_parsed(displaylist);
++                ultramodern::extensions::on_displaylist_completed(displaylist);
++            }
++            else {
++                events_context.action_queue.enqueue(SpTaskAction{ *task });
++            }
++        }
++        else {
++            if (!ultramodern::rsp::run_task(PASS_RDRAM task)) {
++                fprintf(stderr, "Failed to execute task type: %" PRIu32 "\n", task->t.type);
++                ULTRAMODERN_QUICK_EXIT();
++            }
++            sp_complete();
++            ultramodern::save_states::task_finished();
++        }
++        return;
++    }
++
+     // Send gfx tasks to the graphics action queue
+     if (task->t.type == M_GFXTASK) {
+         events_context.action_queue.enqueue(SpTaskAction{ *task });
+@@ -575,6 +735,57 @@ void ultramodern::submit_rsp_task(RDRAM_ARG PTR(OSTask) task_) {
+     }
+ }
+ 
++// --- Save states (save_states.hpp) ---
++
++ultramodern::save_states::EventState ultramodern::save_states::get_event_state(RDRAM_ARG1) {
++    std::lock_guard lock{ events_context.message_mutex };
++    EventState out{};
++    for (int i = 0; i < 2; i++) {
++        const ViState& vi = events_context.vi.states[i];
++        // The mode is in game memory (osViSetMode's), or the dummy mode before the game starts.
++        const uint8_t* mode = reinterpret_cast<const uint8_t*>(vi.mode);
++        out.vi[i].mode = (vi.mode == nullptr || vi.mode == &dummy_mode) ? NULLPTR : (PTR(OSViMode))(int32_t)(mode - rdram + 0x80000000u);
++        out.vi[i].framebuffer = vi.framebuffer;
++        out.vi[i].mq = vi.mq;
++        out.vi[i].msg = vi.msg;
++        out.vi[i].state = vi.state;
++        out.vi[i].control = vi.control;
++        out.vi[i].retrace_count = vi.retrace_count;
++    }
++    out.vi_cur_state = events_context.vi.cur_state;
++    out.vi_field = events_context.vi.field;
++    out.remaining_retraces = remaining_retraces;
++    out.sp_mq = events_context.sp.mq; out.sp_msg = events_context.sp.msg;
++    out.dp_mq = events_context.dp.mq; out.dp_msg = events_context.dp.msg;
++    out.ai_mq = events_context.ai.mq; out.ai_msg = events_context.ai.msg;
++    out.si_mq = events_context.si.mq; out.si_msg = events_context.si.msg;
++    return out;
++}
++
++void ultramodern::save_states::set_event_state(RDRAM_ARG const EventState& state) {
++    std::lock_guard lock{ events_context.message_mutex };
++    for (int i = 0; i < 2; i++) {
++        ViState& vi = events_context.vi.states[i];
++        // Without a mode (a state taken before the game set one), the one there is kept.
++        if (state.vi[i].mode != NULLPTR) {
++            vi.mode = TO_PTR(OSViMode, state.vi[i].mode);
++        }
++        vi.framebuffer = state.vi[i].framebuffer;
++        vi.mq = state.vi[i].mq;
++        vi.msg = state.vi[i].msg;
++        vi.state = state.vi[i].state;
++        vi.control = state.vi[i].control;
++        vi.retrace_count = state.vi[i].retrace_count;
++    }
++    events_context.vi.cur_state = state.vi_cur_state & 1;
++    events_context.vi.field = state.vi_field & 1;
++    remaining_retraces = state.remaining_retraces > 0 ? state.remaining_retraces : 1;
++    events_context.sp.mq = state.sp_mq; events_context.sp.msg = state.sp_msg;
++    events_context.dp.mq = state.dp_mq; events_context.dp.msg = state.dp_msg;
++    events_context.ai.mq = state.ai_mq; events_context.ai.msg = state.ai_msg;
++    events_context.si.mq = state.si_mq; events_context.si.msg = state.si_msg;
++}
++
+ void ultramodern::send_si_message() {
+     ultramodern::enqueue_external_message_src(events_context.si.mq, events_context.si.msg, false, ultramodern::EventMessageSource::Si);
+ }
+diff --git a/ultramodern/src/input.cpp b/ultramodern/src/input.cpp
+index 23228c7..a22dba4 100644
+--- a/ultramodern/src/input.cpp
++++ b/ultramodern/src/input.cpp
+@@ -1,3 +1,4 @@
++#include <atomic>
+ #include <cassert>
+ #include <cmath>
+ 
+@@ -22,6 +23,12 @@ void ultramodern::input::set_callbacks(const callbacks_t& callbacks) {
+     input_callbacks = callbacks;
+ }
+ 
++static std::atomic<ultramodern::input::read_data_callback_t*> read_data_callback = nullptr;
++
++void ultramodern::input::set_read_data_callback(read_data_callback_t* callback) {
++    read_data_callback = callback;
++}
++
+ static std::chrono::high_resolution_clock::time_point input_poll_time;
+ 
+ static void update_poll_time() {
+@@ -162,6 +169,15 @@ void convert_to_n64_range(float x, float y, int8_t& stick_x, int8_t& stick_y) {
+ }
+ 
+ extern "C" void osContGetReadData(OSContPad *data) {
++    // For the read data callback (the harness), the pads past what the game reads don't respond, so what
++    // it's given doesn't depend on what was left in the caller's buffer. Otherwise they're left alone, as
++    // libultra does.
++    if (read_data_callback.load() != nullptr) {
++        for (int controller = max_controllers; controller < MAXCONTROLLERS; controller++) {
++            data[controller] = {};
++            data[controller].err_no = CONT_NO_RESPONSE_ERROR; // CHNL_ERR_NORESP >> 4
++        }
++    }
+     for (int controller = 0; controller < max_controllers; controller++) {
+         uint16_t buttons = 0;
+         float x = 0.0f;
+@@ -181,6 +197,21 @@ extern "C" void osContGetReadData(OSContPad *data) {
+             data[controller].err_no =  CONT_NO_RESPONSE_ERROR; // CHNL_ERR_NORESP >> 4
+         }
+     }
++
++    ultramodern::input::read_data_callback_t* callback = read_data_callback.load();
++    if (callback != nullptr) {
++        ultramodern::input::Pad pads[MAXCONTROLLERS];
++        for (int controller = 0; controller < MAXCONTROLLERS; controller++) {
++            pads[controller] = { data[controller].button, data[controller].stick_x, data[controller].stick_y, data[controller].err_no };
++        }
++        callback(pads, max_controllers);
++        for (int controller = 0; controller < MAXCONTROLLERS; controller++) {
++            data[controller].button = pads[controller].button;
++            data[controller].stick_x = pads[controller].stick_x;
++            data[controller].stick_y = pads[controller].stick_y;
++            data[controller].err_no = pads[controller].err_no;
++        }
++    }
+ }
+ 
+ /* Rumble */
+diff --git a/ultramodern/src/mesgqueue.cpp b/ultramodern/src/mesgqueue.cpp
+index 9944a02..a7a40ae 100644
+--- a/ultramodern/src/mesgqueue.cpp
++++ b/ultramodern/src/mesgqueue.cpp
+@@ -5,6 +5,8 @@
+ 
+ #include "ultramodern/ultra64.h"
+ #include "ultramodern/ultramodern.hpp"
++#include "ultramodern/save_states.hpp"
++#include "ultramodern/timeline.hpp"
+ 
+ struct QueuedMessage {
+     PTR(OSMesgQueue) mq;
+@@ -37,6 +39,16 @@ void ultramodern::enqueue_external_message(PTR(OSMesgQueue) mq, OSMesg msg, bool
+ 
+ bool do_send(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, bool jam, bool block);
+ 
++size_t ultramodern::save_states::external_message_count() {
++    return external_messages.size_approx();
++}
++
++void ultramodern::save_states::drop_external_messages() {
++    QueuedMessage dropped;
++    while (external_messages.try_dequeue(dropped)) {
++    }
++}
++
+ void dequeue_external_messages(RDRAM_ARG1) {
+     QueuedMessage to_send;
+     std::vector<QueuedMessage> requeued_messages{};
+@@ -102,6 +114,7 @@ bool do_send(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, bool jam, bool block) {
+         while (MQ_IS_FULL(mq)) {
+             debug_printf("[Message Queue] Thread %d is blocked on send\n", TO_PTR(OSThread, ultramodern::this_thread())->id);
+             ultramodern::thread_queue_insert(PASS_RDRAM GET_MEMBER(OSMesgQueue, mq_, blocked_on_send), ultramodern::this_thread());
++            ultramodern::save_states::note_wait(ultramodern::save_states::WaitKind::Send, (uint32_t)mq_, (uint32_t)msg, 0);
+             ultramodern::run_next_thread_and_wait(PASS_RDRAM1);
+         }
+     }
+@@ -140,6 +153,7 @@ bool do_recv(RDRAM_ARG PTR(OSMesgQueue) mq_, PTR(OSMesg) msg_, bool block) {
+         while (MQ_IS_EMPTY(mq)) {
+             debug_printf("[Message Queue] Thread %d is blocked on receive\n", TO_PTR(OSThread, ultramodern::this_thread())->id);
+             ultramodern::thread_queue_insert(PASS_RDRAM GET_MEMBER(OSMesgQueue, mq_, blocked_on_recv), ultramodern::this_thread());
++            ultramodern::save_states::note_wait(ultramodern::save_states::WaitKind::Receive, (uint32_t)mq_, (uint32_t)msg_, 1);
+             ultramodern::run_next_thread_and_wait(PASS_RDRAM1);
+         }
+     }
+@@ -162,6 +176,7 @@ bool do_recv(RDRAM_ARG PTR(OSMesgQueue) mq_, PTR(OSMesg) msg_, bool block) {
+ 
+ extern "C" s32 osSendMesg(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, s32 flags) {
+     OSMesgQueue *mq = TO_PTR(OSMesgQueue, mq_);
++    ultramodern::timeline::os_call();
+     bool jam = false;
+     
+     // Don't directly send to the message queue if this isn't a game thread to avoid contention.
+@@ -184,6 +199,7 @@ extern "C" s32 osSendMesg(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, s32 flags)
+ 
+ extern "C" s32 osJamMesg(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, s32 flags) {
+     OSMesgQueue *mq = TO_PTR(OSMesgQueue, mq_);
++    ultramodern::timeline::os_call();
+     bool jam = true;
+     
+     // Don't directly send to the message queue if this isn't a game thread to avoid contention.
+@@ -206,12 +222,16 @@ extern "C" s32 osJamMesg(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, s32 flags)
+ 
+ extern "C" s32 osRecvMesg(RDRAM_ARG PTR(OSMesgQueue) mq_, PTR(OSMesg) msg_, s32 flags) {
+     OSMesgQueue *mq = TO_PTR(OSMesgQueue, mq_);
++    ultramodern::timeline::os_call();
+     
+     assert(ultramodern::is_game_thread() && "RecvMesg not allowed outside of game threads.");
+-    
++
+     // Handle any messages that have been received from an external thread.
+     dequeue_external_messages(PASS_RDRAM1);
+ 
++    // A safe point for save states (save_states.hpp), if no other thread is ready to run.
++    ultramodern::save_states::on_receive(PASS_RDRAM mq_, msg_, flags);
++
+     // Try to receive a message.
+     bool received = do_recv(PASS_RDRAM mq_, msg_, flags == OS_MESG_BLOCK);
+     
+diff --git a/ultramodern/src/save_states.cpp b/ultramodern/src/save_states.cpp
+new file mode 100644
+index 0000000..afdc477
+--- /dev/null
++++ b/ultramodern/src/save_states.cpp
+@@ -0,0 +1,328 @@
++// Save states: the game's threads, where each one waits, and the idle moment (see save_states.hpp for
++// how a save state of a recompiled game works).
++
++#include <algorithm>
++#include <atomic>
++#include <mutex>
++#include <vector>
++
++#include "ultramodern/ultra64.h"
++#include "ultramodern/ultramodern.hpp"
++#include "ultramodern/save_states.hpp"
++#include "ultramodern/timeline.hpp"
++
++#if defined(_WIN32)
++#   define WIN32_LEAN_AND_MEAN
++#   include <Windows.h>
++#elif defined(__APPLE__)
++#   include <execinfo.h>
++#   include <mach-o/dyld.h>
++#   include <mach-o/loader.h>
++#   include <cstring>
++#elif defined(__ANDROID__)
++#   include <link.h>
++#   include <unwind.h>
++#else
++#   include <execinfo.h>
++#   include <link.h>
++#endif
++
++namespace {
++    // --- Where a thread waits: its native call stack, as offsets into the program ---
++
++    // The program's own code, the range a frame has to be in to count. The other frames (the C
++    // runtime's start of a thread, the system's) are left out: their addresses change from one run to
++    // the next, while the program's offsets don't (for the same build).
++    struct ImageRange {
++        uintptr_t start = 0;
++        uintptr_t end = 0;
++    };
++
++#if defined(_WIN32)
++    ImageRange find_image_range() {
++        // The program itself (ultramodern is linked into it).
++        HMODULE module = GetModuleHandleW(nullptr);
++        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module);
++        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const uint8_t*>(module) + dos->e_lfanew);
++        ImageRange range;
++        range.start = reinterpret_cast<uintptr_t>(module);
++        range.end = range.start + nt->OptionalHeader.SizeOfImage;
++        return range;
++    }
++#elif defined(__APPLE__)
++    ImageRange find_image_range() {
++        // Image 0 is the program. Its range is its segments' (but __PAGEZERO), moved by its slide.
++        const auto* header = reinterpret_cast<const mach_header_64*>(_dyld_get_image_header(0));
++        const intptr_t slide = _dyld_get_image_vmaddr_slide(0);
++        ImageRange range{ UINTPTR_MAX, 0 };
++        const uint8_t* command = reinterpret_cast<const uint8_t*>(header + 1);
++        for (uint32_t i = 0; i < header->ncmds; i++) {
++            const auto* load = reinterpret_cast<const load_command*>(command);
++            if (load->cmd == LC_SEGMENT_64) {
++                const auto* segment = reinterpret_cast<const segment_command_64*>(load);
++                if (std::strcmp(segment->segname, "__PAGEZERO") != 0) {
++                    range.start = std::min<uintptr_t>(range.start, segment->vmaddr + slide);
++                    range.end = std::max<uintptr_t>(range.end, segment->vmaddr + segment->vmsize + slide);
++                }
++            }
++            command += load->cmdsize;
++        }
++        return range;
++    }
++#else
++    ImageRange find_image_range() {
++        // On Android the game and ultramodern live in a shared library loaded by SDL.
++        ImageRange range{ UINTPTR_MAX, 0 };
++        dl_iterate_phdr([](dl_phdr_info* info, size_t, void* data) -> int {
++            ImageRange image{ UINTPTR_MAX, 0 };
++            const uintptr_t anchor = reinterpret_cast<uintptr_t>(&find_image_range);
++            bool contains_anchor = false;
++            for (int i = 0; i < info->dlpi_phnum; i++) {
++                const auto& segment = info->dlpi_phdr[i];
++                if (segment.p_type == PT_LOAD) {
++                    const uintptr_t start = info->dlpi_addr + segment.p_vaddr;
++                    const uintptr_t end = start + segment.p_memsz;
++                    image.start = std::min(image.start, start);
++                    image.end = std::max(image.end, end);
++                    contains_anchor |= start <= anchor && anchor < end;
++                }
++            }
++            if (!contains_anchor) {
++                return 0;
++            }
++            *static_cast<ImageRange*>(data) = image;
++            return 1;
++        }, &range);
++        return range;
++    }
++#endif
++
++    const ImageRange& image_range() {
++        static const ImageRange range = find_image_range();
++        return range;
++    }
++
++    // FNV-1a over the frames' offsets.
++    struct Hash {
++        uint64_t value = 0xCBF29CE484222325ull;
++        uint32_t count = 0;
++        void add(uintptr_t frame) {
++            const ImageRange& range = image_range();
++            if (frame < range.start || frame >= range.end) {
++                return;
++            }
++            uint64_t offset = frame - range.start;
++            for (int i = 0; i < 8; i++) {
++                value ^= offset & 0xFF;
++                value *= 0x100000001B3ull;
++                offset >>= 8;
++            }
++            count++;
++        }
++    };
++
++    // The calling thread's native call stack, hashed.
++    void capture_signature(uint64_t& signature, uint32_t& depth) {
++        Hash hash;
++#if defined(_WIN32)
++        // RtlCaptureStackBackTrace walks the stack with the program's unwind data, so it works
++        // without frame pointers. Up to 62 frames at a time.
++        constexpr ULONG batch = 62;
++        void* frames[batch];
++        ULONG skip = 1;
++        while (skip < 2048) {
++            const USHORT count = RtlCaptureStackBackTrace(skip, batch, frames, nullptr);
++            for (USHORT i = 0; i < count; i++) {
++                hash.add(reinterpret_cast<uintptr_t>(frames[i]));
++            }
++            if (count < batch) {
++                break;
++            }
++            skip += count;
++        }
++#elif defined(__ANDROID__)
++        // Android's execinfo backtrace is available from API 33. The port supports API 30.
++        _Unwind_Backtrace([](_Unwind_Context* frame, void* data) {
++            auto& hash = *static_cast<Hash*>(data);
++            hash.add(_Unwind_GetIP(frame));
++            return hash.count < 1024 ? _URC_NO_REASON : _URC_END_OF_STACK;
++        }, &hash);
++#else
++        void* frames[1024];
++        const int count = backtrace(frames, 1024);
++        for (int i = 1; i < count; i++) {
++            hash.add(reinterpret_cast<uintptr_t>(frames[i]));
++        }
++#endif
++        signature = hash.value;
++        depth = hash.count;
++    }
++
++    // --- The game's threads ---
++
++    std::mutex threads_mutex;
++    std::vector<UltraThreadContext*> game_threads;
++
++    std::atomic<ultramodern::save_states::safe_point_callback_t> safe_point_callback = nullptr;
++    std::atomic<bool> safe_points_wanted = false;
++    std::atomic<int32_t> tasks_in_flight = 0;
++}
++
++thread_local UltraThreadContext* current_thread_context = nullptr;
++
++void ultramodern::save_states::register_thread(UltraThreadContext* context, PTR(OSThread) thread) {
++    context->self = thread;
++    std::lock_guard lock{ threads_mutex };
++    game_threads.push_back(context);
++}
++
++UltraThreadContext* ultramodern::save_states::known_context(UltraThreadContext* context) {
++    std::lock_guard lock{ threads_mutex };
++    return std::find(game_threads.begin(), game_threads.end(), context) != game_threads.end() ? context : nullptr;
++}
++
++void ultramodern::save_states::unregister_thread(UltraThreadContext* context) {
++    std::lock_guard lock{ threads_mutex };
++    std::erase(game_threads, context);
++}
++
++uint64_t ultramodern::save_states::program_fingerprint(uintptr_t extra) {
++    // Where some of the runtime's functions are in the program (as offsets, like the signatures), the
++    // program's size, and a place the caller adds: a build that changes the code nearly always moves one.
++    Hash hash;
++    hash.add(reinterpret_cast<uintptr_t>(&ultramodern::save_states::on_idle));
++    hash.add(reinterpret_cast<uintptr_t>(&ultramodern::run_next_thread_and_wait));
++    hash.add(reinterpret_cast<uintptr_t>(&osRecvMesg));
++    hash.add(extra);
++    const ImageRange& range = image_range();
++    uint64_t size = range.end - range.start;
++    for (int i = 0; i < 8; i++) {
++        hash.value ^= size & 0xFF;
++        hash.value *= 0x100000001B3ull;
++        size >>= 8;
++    }
++    return hash.value;
++}
++
++void ultramodern::save_states::set_current_thread(UltraThreadContext* context) {
++    current_thread_context = context;
++}
++
++void ultramodern::save_states::record_wait(UltraThreadContext* context, WaitKind kind) {
++    capture_signature(context->wait_signature, context->wait_depth);
++    // A message queue wait (note_wait, just before) tells its own kind and values.
++    if (context->noted_kind != 0) {
++        kind = (WaitKind)context->noted_kind;
++    }
++    context->wait_kind = (uint32_t)kind;
++    for (int i = 0; i < 3; i++) {
++        context->wait_args[i] = context->noted_args[i];
++        context->noted_args[i] = 0;
++    }
++    context->noted_kind = 0;
++    // With the kind and the values, which the native frames hold as it waits.
++    uint32_t values[4] = { context->wait_kind, context->wait_args[0], context->wait_args[1], context->wait_args[2] };
++    for (uint32_t value : values) {
++        for (int i = 0; i < 4; i++) {
++            context->wait_signature ^= value & 0xFF;
++            context->wait_signature *= 0x100000001B3ull;
++            value >>= 8;
++        }
++    }
++}
++
++void ultramodern::save_states::note_wait(WaitKind kind, uint32_t a, uint32_t b, uint32_t c) {
++    if (current_thread_context != nullptr) {
++        current_thread_context->noted_kind = (uint32_t)kind;
++        current_thread_context->noted_args[0] = a;
++        current_thread_context->noted_args[1] = b;
++        current_thread_context->noted_args[2] = c;
++    }
++}
++
++void ultramodern::save_states::set_thread_game_context(void* game_context) {
++    if (current_thread_context != nullptr) {
++        current_thread_context->game_context = game_context;
++    }
++}
++
++std::vector<ultramodern::save_states::ThreadInfo> ultramodern::save_states::get_threads(RDRAM_ARG1) {
++    std::vector<ThreadInfo> out;
++    std::lock_guard lock{ threads_mutex };
++    for (UltraThreadContext* context : game_threads) {
++        OSThread* thread = TO_PTR(OSThread, context->self);
++        // A thread being destroyed (its OSThread no longer has its context) is left out.
++        if (thread->context != context) {
++            continue;
++        }
++        out.push_back({ context->self, thread->id, context->game_context, context->wait_signature, context->wait_depth,
++            (WaitKind)context->wait_kind, { context->wait_args[0], context->wait_args[1], context->wait_args[2] } });
++    }
++    return out;
++}
++
++void ultramodern::save_states::restore_thread_link(RDRAM_ARG PTR(OSThread) thread_) {
++    std::lock_guard lock{ threads_mutex };
++    for (UltraThreadContext* context : game_threads) {
++        if (context->self == thread_) {
++            TO_PTR(OSThread, thread_)->context = context;
++            return;
++        }
++    }
++}
++
++void ultramodern::save_states::set_safe_point_callback(safe_point_callback_t callback) {
++    safe_point_callback = callback;
++}
++
++void ultramodern::save_states::set_safe_points_wanted(bool wanted) {
++    safe_points_wanted = wanted;
++}
++
++void ultramodern::save_states::on_receive(RDRAM_ARG PTR(OSMesgQueue) mq, PTR(OSMesg) msg, int32_t flags) {
++    const safe_point_callback_t callback = safe_point_callback.load();
++    if (callback == nullptr || !safe_points_wanted.load() || current_thread_context == nullptr) {
++        return;
++    }
++    // In deterministic mode only at delivery points (TimelineState).
++    if (ultramodern::timeline::enabled()) {
++        return;
++    }
++    // Every other thread waits only with none ready to run.
++    if (!thread_queue_empty(PASS_RDRAM running_queue)) {
++        return;
++    }
++    // The running thread is here, in osRecvMesg with these values (held in its native frames).
++    note_wait(WaitKind::ReceiveRunning, (uint32_t)mq, (uint32_t)msg, (uint32_t)flags);
++    record_wait(current_thread_context, WaitKind::ReceiveRunning);
++    callback(PASS_RDRAM1);
++}
++
++void ultramodern::save_states::on_idle(RDRAM_ARG1) {
++    const safe_point_callback_t callback = safe_point_callback.load();
++    if (callback == nullptr || !safe_points_wanted.load()) {
++        return;
++    }
++    // The idle thread "waits" here, in pause_self.
++    if (current_thread_context != nullptr) {
++        record_wait(current_thread_context, WaitKind::Idle);
++    }
++    callback(PASS_RDRAM1);
++}
++
++bool ultramodern::save_states::is_quiet() {
++    // In this order: a task's last message is sent before it counts as finished, so with none in flight,
++    // any message it sent is either still waiting below or was handed to the game.
++    if (tasks_in_flight.load() != 0) {
++        return false;
++    }
++    return external_message_count() == 0 && timer_actions_pending() == 0;
++}
++
++void ultramodern::save_states::task_submitted() {
++    tasks_in_flight.fetch_add(1);
++}
++
++void ultramodern::save_states::task_finished() {
++    tasks_in_flight.fetch_sub(1);
++}
+diff --git a/ultramodern/src/scheduling.cpp b/ultramodern/src/scheduling.cpp
+index a22f747..48cff77 100644
+--- a/ultramodern/src/scheduling.cpp
++++ b/ultramodern/src/scheduling.cpp
+@@ -1,4 +1,6 @@
+ #include "ultramodern/ultramodern.hpp"
++#include "ultramodern/save_states.hpp"
++#include "ultramodern/timeline.hpp"
+ 
+ void ultramodern::schedule_running_thread(RDRAM_ARG PTR(OSThread) t_) {
+     debug_printf("[Scheduling] Adding thread %d to the running queue\n", TO_PTR(OSThread, t_)->id);
+@@ -31,18 +33,39 @@ void ultramodern::check_running_queue(RDRAM_ARG1) {
+ 
+ extern "C" void pause_self(RDRAM_ARG1) {
+     while (true) {
+-        // Wait until an external message arrives, then allow the next thread to run.
+-        ultramodern::wait_for_external_message(PASS_RDRAM1);
++        // The idle thread runs only while every other game thread waits: the moment save states are
++        // taken and loaded at (save_states.hpp).
++        ultramodern::save_states::on_idle(PASS_RDRAM1);
++        if (ultramodern::timeline::enabled()) {
++            // A delivery point: the events due next, until one wakes a thread.
++            ultramodern::timeline::deliver(PASS_RDRAM true, 0);
++        }
++        else {
++            // Wait until an external message arrives, then allow the next thread to run.
++            ultramodern::wait_for_external_message(PASS_RDRAM1);
++        }
+         ultramodern::check_running_queue(PASS_RDRAM1);
+     }
+ }
+ 
+ extern "C" void yield_self(RDRAM_ARG1) {
+-    ultramodern::wait_for_external_message(PASS_RDRAM1);
++    if (ultramodern::timeline::enabled()) {
++        // Nothing would post the message it waits for: a delivery point, as yield_self_1ms's.
++        ultramodern::timeline::deliver(PASS_RDRAM false, 46'875);
++    }
++    else {
++        ultramodern::wait_for_external_message(PASS_RDRAM1);
++    }
+     ultramodern::check_running_queue(PASS_RDRAM1);
+ }
+ 
+ extern "C" void yield_self_1ms(RDRAM_ARG1) {
+-    ultramodern::wait_for_external_message_timed(PASS_RDRAM1, 1);
++    if (ultramodern::timeline::enabled()) {
++        // A delivery point for up to 1 ms of virtual time (46,875 ticks).
++        ultramodern::timeline::deliver(PASS_RDRAM false, 46'875);
++    }
++    else {
++        ultramodern::wait_for_external_message_timed(PASS_RDRAM1, 1);
++    }
+     ultramodern::check_running_queue(PASS_RDRAM1);
+ }
 diff --git a/ultramodern/src/threads.cpp b/ultramodern/src/threads.cpp
-index 6e3ed18..75a76de 100644
+index 6e3ed18..b5ea11d 100644
 --- a/ultramodern/src/threads.cpp
 +++ b/ultramodern/src/threads.cpp
-@@ -150,8 +150,18 @@ void ultramodern::set_native_thread_name(const std::string& name) {
+@@ -8,6 +8,7 @@
+ #include "blockingconcurrentqueue.h"
+ 
+ #include "ultramodern/threads.hpp"
++#include "ultramodern/save_states.hpp"
+ 
+ // Native APIs only used to set thread names for easier debugging
+ #ifdef _WIN32
+@@ -150,8 +151,18 @@ void ultramodern::set_native_thread_name(const std::string& name) {
  void ultramodern::set_native_thread_priority(ThreadPriority pri) {}
  #endif
  
@@ -362,3 +2310,680 @@ index 6e3ed18..75a76de 100644
      // If this thread's context was replaced by another thread or deleted, destroy it again from its own context.
      // This will trigger thread cleanup instead.
      if (TO_PTR(OSThread, ultramodern::this_thread())->context != thread_context) {
+@@ -159,9 +170,19 @@ void wait_for_resumed(RDRAM_ARG UltraThreadContext* thread_context) {
+     }
+ }
+ 
++// A thread's native context, from its OSThread in game memory: only one of the game threads' (save_states.hpp's
++// known_context), never whatever the memory holds.
++static UltraThreadContext* context_of(OSThread* t) {
++    UltraThreadContext* context = ultramodern::save_states::known_context(t->context);
++    if (context == nullptr) {
++        throw std::runtime_error("A thread to run isn't one of the game's\n");
++    }
++    return context;
++}
++
+ void resume_thread(OSThread* t) {
+     debug_printf("[Thread] Resuming execution of thread %d\n", t->id);
+-    t->context->running.signal();
++    context_of(t)->running.signal();
+ }
+ 
+ void run_next_thread(RDRAM_ARG1) {
+@@ -171,17 +192,21 @@ void run_next_thread(RDRAM_ARG1) {
+ 
+     OSThread* to_run = TO_PTR(OSThread, ultramodern::thread_queue_pop(PASS_RDRAM ultramodern::running_queue));
+     debug_printf("[Scheduling] Resuming execution of thread %d\n", to_run->id);
+-    to_run->context->running.signal();
++    context_of(to_run)->running.signal();
+ }
+ 
+ void ultramodern::run_next_thread_and_wait(RDRAM_ARG1) {
+-    UltraThreadContext* cur_context = TO_PTR(OSThread, thread_self)->context;
++    UltraThreadContext* cur_context = context_of(TO_PTR(OSThread, thread_self));
++    // Where this thread waits, for save states (save_states.hpp): before the next thread runs. A message
++    // queue wait has noted its own kind; otherwise the thread stops itself.
++    ultramodern::save_states::record_wait(cur_context, ultramodern::save_states::WaitKind::Stopped);
+     run_next_thread(PASS_RDRAM1);
+     wait_for_resumed(PASS_RDRAM cur_context);
+ }
+ 
+ void ultramodern::resume_thread_and_wait(RDRAM_ARG OSThread *t) {
+-    UltraThreadContext* cur_context = TO_PTR(OSThread, thread_self)->context;
++    UltraThreadContext* cur_context = context_of(TO_PTR(OSThread, thread_self));
++    ultramodern::save_states::record_wait(cur_context, ultramodern::save_states::WaitKind::Preempted);
+     resume_thread(t);
+     wait_for_resumed(PASS_RDRAM cur_context);
+ }
+@@ -191,12 +216,14 @@ static void _thread_func(RDRAM_ARG PTR(OSThread) self_, PTR(thread_func_t) entry
+     debug_printf("[Thread] Thread created: %d\n", self->id);
+     thread_self = self_;
+     is_game_thread = true;
++    ultramodern::save_states::set_current_thread(thread_context);
+ 
+     // Set the thread name
+     ultramodern::set_native_thread_name(ultramodern::threads::get_game_thread_name(self));
+     ultramodern::set_native_thread_priority(ultramodern::ThreadPriority::High);
+ 
+     // Signal the initialized semaphore to indicate that this thread can be started.
++    ultramodern::save_states::record_wait(thread_context, ultramodern::save_states::WaitKind::Stopped);
+     thread_context->initialized.signal();
+ 
+     debug_printf("[Thread] Thread waiting to be started: %d\n", self->id);
+@@ -263,6 +290,7 @@ extern "C" void osCreateThread(RDRAM_ARG PTR(OSThread) t_, OSId id, PTR(thread_f
+     // Pass the context as an argument to the thread function to ensure that it can't get cleared before the thread captures its value.
+     UltraThreadContext* context = new UltraThreadContext{};
+     t->context = context;
++    ultramodern::save_states::register_thread(context, t_);
+     context->host_thread = std::thread{_thread_func, PASS_RDRAM t_, entrypoint, arg, t->context};
+ 
+     // Wait until the thread is initialized to indicate that it's ready to be started.
+@@ -297,7 +325,7 @@ extern "C" void osDestroyThread(RDRAM_ARG PTR(OSThread) t_) {
+         ultramodern::thread_queue_remove(PASS_RDRAM t->queue, t_);
+     }
+     // Check if the thread has already been destroyed to prevent destroying it again.
+-    UltraThreadContext* cur_context = t->context;
++    UltraThreadContext* cur_context = ultramodern::save_states::known_context(t->context);
+     if (cur_context != nullptr) {
+         // Mark the target thread as destroyed and resume it. When it starts it'll check this and terminate itself instead of resuming.
+         t->context = nullptr;
+@@ -363,6 +391,7 @@ void ultramodern::init_thread_cleanup() {
+ }
+ 
+ void ultramodern::cleanup_thread(UltraThreadContext *cur_context) {
++    ultramodern::save_states::unregister_thread(cur_context);
+     deleted_threads.enqueue(cur_context);
+ }
+ 
+diff --git a/ultramodern/src/timeline.cpp b/ultramodern/src/timeline.cpp
+new file mode 100644
+index 0000000..ebf7321
+--- /dev/null
++++ b/ultramodern/src/timeline.cpp
+@@ -0,0 +1,251 @@
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <random>
++#include <thread>
++
++#include "ultramodern/ultramodern.hpp"
++#include "ultramodern/save_states.hpp"
++#include "ultramodern/timeline.hpp"
++
++// Deterministic mode (timeline.hpp). The timeline's own state is only used at delivery points, which
++// are on the game thread running at the time (one at a time), so it needs no lock.
++
++void dequeue_external_messages(RDRAM_ARG1);
++extern std::atomic_bool exited;
++std::chrono::microseconds ticks_to_duration(uint64_t ticks);
++
++namespace {
++    // Exactly 60 VIs a second: a whole number of ticks (46,875,000 a second) each.
++    constexpr uint64_t ticks_per_vi = 46'875'000 / 60;
++
++    std::atomic_bool deterministic = false;
++    bool fast = false;
++    std::atomic_bool catching_up = false;
++    // Set as catching up stops, for pace: from then it paces from where the game is, not from where it was
++    // before (the time it gained would be slept away, and the others ahead again).
++    std::atomic_bool pace_from_now = false;
++    // Replaying till the timeline passes this (0: not).
++    std::atomic<uint64_t> replay_end = 0;
++    // Pacing put off by pace_later, not yet taken (microseconds).
++    std::atomic<uint64_t> later_us = 0;
++    // The time of the last delivery, and the next VI's number (VI k is at k × ticks_per_vi).
++    uint64_t now = 0;
++    uint64_t next_vi = 1;
++    // Real time at virtual time 0 (moved on after a stall, so the game doesn't then race to catch up).
++    std::chrono::high_resolution_clock::time_point real_start;
++
++    std::atomic<uint32_t> jitter_max_us = 0;
++
++    // The game's bursts of work between two delivery points: the OS calls in each, and the real time it
++    // took. The longest are logged: a game that never went idle (which no limit stops) would show here.
++    // Counted at OS calls, which in deterministic mode only game threads make (no host thread posts to the
++    // game), but atomic all the same.
++    std::atomic<uint64_t> burst_calls = 0;
++    std::chrono::high_resolution_clock::time_point burst_start;
++    bool in_burst = false;
++    uint64_t most_calls = 0;
++    std::chrono::microseconds longest{ 0 };
++
++    void burst_ended() {
++        if (!in_burst) {
++            return;
++        }
++        in_burst = false;
++        const auto took = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::high_resolution_clock::now() - burst_start);
++        bool more = false;
++        const uint64_t calls = burst_calls.load(std::memory_order_relaxed);
++        if (calls > most_calls) {
++            most_calls = calls;
++            more = true;
++        }
++        if (took > longest) {
++            longest = took;
++            more = true;
++        }
++        if (more) {
++            std::printf("[timeline] at %.2f s: a burst of %llu OS calls, %.2f ms (the most so far: %llu calls, %.2f ms)\n",
++                now / 46'875'000.0, (unsigned long long)calls, took.count() / 1000.0,
++                (unsigned long long)most_calls, longest.count() / 1000.0);
++            std::fflush(stdout);
++        }
++    }
++
++    void burst_started() {
++        in_burst = true;
++        burst_calls = 0;
++        burst_start = std::chrono::high_resolution_clock::now();
++    }
++
++    // Waits for real time to reach virtual time `ticks`. Past the replay's end, it's played as it was the first time.
++    void pace(uint64_t ticks) {
++        const uint64_t end = replay_end.load(std::memory_order_relaxed);
++        if (end != 0 && ticks > end) {
++            replay_end = 0;
++        }
++        using namespace std::chrono_literals;
++        if (fast || catching_up.load(std::memory_order_relaxed) || replay_end.load(std::memory_order_relaxed) != 0) {
++            return;
++        }
++        const auto real_now = std::chrono::high_resolution_clock::now();
++        if (pace_from_now.exchange(false)) {
++            real_start = real_now - ticks_to_duration(ticks);
++        }
++        real_start += std::chrono::microseconds{ later_us.exchange(0) };
++        const auto target = real_start + ticks_to_duration(ticks);
++        if (real_now < target) {
++            ultramodern::sleep_until(target);
++        }
++        else if (real_now - target > 100ms) {
++            real_start += real_now - target;
++        }
++    }
++}
++
++void ultramodern::timeline::enable(bool fast_) {
++    fast = fast_;
++    now = 0;
++    next_vi = 1;
++    deterministic = true;
++    ultramodern::timeline_parts::clock_enable();
++    ultramodern::timeline_parts::vi_take_over();
++    real_start = std::chrono::high_resolution_clock::now();
++}
++
++void ultramodern::timeline::set_catching_up(bool on) {
++    // Paced again from where the game is (from any thread: pace, on the game's, moves real_start).
++    if (!on && catching_up.exchange(false)) {
++        pace_from_now = true;
++    }
++    catching_up = on;
++}
++
++void ultramodern::timeline::pace_later(uint32_t us) {
++    later_us += us;
++}
++
++void ultramodern::timeline::set_replay_until(uint64_t ticks) {
++    replay_end = ticks;
++}
++
++uint64_t ultramodern::timeline::replay_until() {
++    return replay_end.load(std::memory_order_relaxed);
++}
++
++bool ultramodern::timeline::replaying() {
++    return replay_until() != 0;
++}
++
++bool ultramodern::timeline::enabled() {
++    return deterministic.load();
++}
++
++uint64_t ultramodern::timeline::delivery_time() {
++    return now;
++}
++
++ultramodern::save_states::TimelineState ultramodern::save_states::get_timeline_state() {
++    if (!deterministic) {
++        return {};
++    }
++    return { 1, 0, now, next_vi, ultramodern::timeline_parts::dp_due(), 0 };
++}
++
++void ultramodern::save_states::set_timeline_state(const TimelineState* state, uint64_t clock) {
++    if (!deterministic) {
++        return;
++    }
++    if (state != nullptr && state->deterministic != 0) {
++        now = state->now;
++        next_vi = state->next_vi;
++        ultramodern::timeline_parts::set_dp_due(state->dp_due);
++    }
++    else {
++        // A state from normal mode: the timeline goes on from its clock, at the next whole VI.
++        now = clock;
++        next_vi = clock / ticks_per_vi + 1;
++        ultramodern::timeline_parts::set_dp_due(0);
++    }
++    // Paced from here, neither waiting for nor racing to the state's time. (Not while replaying: the game
++    // plays again up to where it was, and is paced from there as before.)
++    if (replay_end == 0) {
++        real_start = std::chrono::high_resolution_clock::now() - ticks_to_duration(now);
++    }
++    in_burst = false;
++}
++
++void ultramodern::timeline::set_jitter(uint32_t max_us) {
++    jitter_max_us = max_us;
++}
++
++void ultramodern::timeline::os_call() {
++    if (!deterministic) {
++        return;
++    }
++    burst_calls.fetch_add(1, std::memory_order_relaxed);
++    jitter();
++}
++
++void ultramodern::timeline::jitter() {
++    const uint32_t max_us = jitter_max_us.load();
++    if (max_us == 0) {
++        return;
++    }
++    thread_local std::mt19937 random{ std::random_device{}() };
++    std::this_thread::sleep_for(std::chrono::microseconds{ random() % max_us });
++}
++
++void ultramodern::timeline::deliver(RDRAM_ARG bool until_woken, uint64_t max_ticks) {
++    burst_ended();
++    // The game's own messages first (PI, SI, SP done: posted by game threads, so in the same order
++    // every run).
++    dequeue_external_messages(PASS_RDRAM1);
++    if (until_woken && !thread_queue_empty(PASS_RDRAM running_queue)) {
++        burst_started();
++        return;
++    }
++    const uint64_t stop_at = until_woken ? UINT64_MAX : now + max_ticks;
++    while (true) {
++        // Once the game is quitting, its memory goes: the game waits for good, as it does in normal
++        // mode when nothing more arrives.
++        while (exited) {
++            std::this_thread::sleep_for(std::chrono::seconds{ 1 });
++        }
++        // The next event: the next VI, or a timer that runs out sooner (never before the last).
++        const uint64_t vi_time = next_vi * ticks_per_vi;
++        uint64_t at = vi_time;
++        uint64_t deadline;
++        if (ultramodern::timeline_parts::timers_next_deadline(PASS_RDRAM deadline) && deadline < at) {
++            at = deadline;
++        }
++        at = std::max(at, now);
++        if (at > stop_at) {
++            pace(stop_at);
++            now = stop_at;
++            ultramodern::timeline_parts::clock_advance_to(now);
++            burst_started();
++            return;
++        }
++
++        pace(at);
++        now = at;
++        ultramodern::timeline_parts::clock_advance_to(now);
++        // In this order: DP done before the VI it's due at, so the scheduler sees the task done at the VI.
++        const bool vi_due = at == vi_time;
++        if (vi_due) {
++            ultramodern::timeline_parts::dp_deliver();
++        }
++        ultramodern::timeline_parts::timers_fire_due(PASS_RDRAM now);
++        if (vi_due) {
++            ultramodern::timeline_parts::vi_deliver(PASS_RDRAM1);
++            next_vi++;
++        }
++        dequeue_external_messages(PASS_RDRAM1);
++
++        if (until_woken && !thread_queue_empty(PASS_RDRAM running_queue)) {
++            burst_started();
++            return;
++        }
++    }
++}
+diff --git a/ultramodern/src/timer.cpp b/ultramodern/src/timer.cpp
+index ee26c45..b872110 100644
+--- a/ultramodern/src/timer.cpp
++++ b/ultramodern/src/timer.cpp
+@@ -1,10 +1,16 @@
+ #include <thread>
+ #include <variant>
+-#include <set>
++#include <algorithm>
++#include <atomic>
++#include <condition_variable>
++#include <mutex>
++#include <vector>
+ #include "blockingconcurrentqueue.h"
+ 
+ #include "ultramodern/ultra64.h"
+ #include "ultramodern/ultramodern.hpp"
++#include "ultramodern/save_states.hpp"
++#include "ultramodern/timeline.hpp"
+ 
+ #ifdef _WIN32
+ #define WIN32_LEAN_AND_MEAN
+@@ -29,20 +35,27 @@ struct OSTimer {
+     OSMesg msg;
+ };
+ 
+-struct AddTimerAction {
+-    PTR(OSTimer) timer;
+-};
+-
+-struct RemoveTimerAction {
+-    PTR(OSTimer) timer;
++// The running timers, for the timer thread. A list, not a set kept in deadline order: the deadlines are
++// in game memory, which loading a save state overwrites (save_states.hpp), and a timer set again while
++// it runs gets a new one. There are only ever a few, so the next one is found by looking at each.
++//
++// Made once and never destroyed: a static one was destroyed as the program exited, with the thread still
++// waiting on it, and on Linux destroying a condition variable waits for its waiters (glibc's
++// pthread_cond_destroy), so quitting hung (issue #127); the queue it replaced didn't wait. The thread is
++// stopped and joined as the game quits (join_timer_thread): left running, a timer running out as the
++// program ended read game memory freed, and quitting crashed.
++struct TimerContext {
++    std::thread thread;
++    bool stopping = false;
++    std::mutex mutex;
++    std::condition_variable changed;
++    std::vector<PTR(OSTimer)> active;
+ };
++TimerContext& timer_context = *new TimerContext{};
+ 
+-using Action = std::variant<AddTimerAction, RemoveTimerAction>;
+-
+-struct {
+-    std::thread thread;
+-    moodycamel::BlockingConcurrentQueue<Action> action_queue{};
+-} timer_context;
++// The game's clock is the time since the program started, less this offset, in ticks. Loading a save
++// state sets it so the clock goes on from the state's time (save_states.hpp).
++static std::atomic<int64_t> clock_offset = 0;
+ 
+ uint64_t duration_to_ticks(std::chrono::high_resolution_clock::duration duration) {
+     uint64_t delta_micros = std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
+@@ -59,90 +72,138 @@ std::chrono::microseconds ticks_to_duration(uint64_t ticks) {
+ }
+ 
+ std::chrono::high_resolution_clock::time_point ticks_to_timepoint(uint64_t ticks) {
+-    return start_time + ticks_to_duration(ticks);
++    return start_time + ticks_to_duration(ticks + clock_offset.load());
++}
++
++// The virtual clock, in deterministic mode (timeline.hpp): the timeline's time, which each read of
++// the clock moves on a step, so reads still differ and loops that wait on the clock still end.
++static std::atomic<bool> virtual_clock = false;
++// About a microsecond.
++constexpr uint64_t virtual_ticks_per_read = 47;
++static std::atomic<uint64_t> virtual_now = 0;
++
++uint64_t real_time_now() {
++    return duration_to_ticks(std::chrono::high_resolution_clock::now() - start_time) - clock_offset.load();
+ }
+ 
++// The game's clock, for the game's own reads: with the virtual clock, each moves it on.
+ uint64_t time_now() {
+-    return duration_to_ticks(std::chrono::high_resolution_clock::now() - start_time);
++    if (virtual_clock.load()) {
++        return virtual_now.fetch_add(virtual_ticks_per_read) + virtual_ticks_per_read;
++    }
++    return real_time_now();
+ }
+ 
+-void timer_thread(RDRAM_ARG1) {
+-    ultramodern::set_native_thread_name("Timer Thread");
+-    ultramodern::set_native_thread_priority(ultramodern::ThreadPriority::VeryHigh);
++// The game's clock without moving it, for the runtime's own reads.
++uint64_t peek_time_now() {
++    if (virtual_clock.load()) {
++        return virtual_now.load();
++    }
++    return real_time_now();
++}
+ 
+-    // Lambda comparator function to keep the set ordered
+-    auto timer_sort = [PASS_RDRAM1](PTR(OSTimer) a_, PTR(OSTimer) b_) {
+-        OSTimer* a = TO_PTR(OSTimer, a_);
+-        OSTimer* b = TO_PTR(OSTimer, b_);
++void ultramodern::timeline_parts::clock_enable() {
++    // From 0, not the time since the program started, which differs from run to run.
++    virtual_now = 0;
++    virtual_clock = true;
++}
+ 
+-        // Order by timestamp if the timers have different timestamps
+-        if (a->timestamp != b->timestamp) {
+-            return a->timestamp < b->timestamp;
+-        }
++void ultramodern::timeline_parts::clock_advance_to(uint64_t ticks) {
++    uint64_t now = virtual_now.load();
++    while (now < ticks && !virtual_now.compare_exchange_weak(now, ticks)) {
++    }
++}
+ 
+-        // If they have the exact same timestamp then order by address instead
+-        return a < b;
+-    };
+-
+-    // Ordered set of timers that are currently active
+-    std::set<PTR(OSTimer), decltype(timer_sort)> active_timers{timer_sort};
+-    
+-    // Lambda to process a timer action to handle adding and removing timers
+-    auto process_timer_action = [&](const Action& action) {
+-        // Determine the action type and act on it
+-        if (const auto* add_action = std::get_if<AddTimerAction>(&action)) {
+-            active_timers.insert(add_action->timer);
+-        } else if (const auto* remove_action = std::get_if<RemoveTimerAction>(&action)) {
+-            active_timers.erase(remove_action->timer);
++// The running timer that runs out first (the lower address of two with the same deadline).
++static std::vector<PTR(OSTimer)>::iterator next_timer(RDRAM_ARG1) {
++    auto next = timer_context.active.begin();
++    for (auto it = timer_context.active.begin(); it != timer_context.active.end(); ++it) {
++        const OSTimer* a = TO_PTR(OSTimer, *it);
++        const OSTimer* b = TO_PTR(OSTimer, *next);
++        if (a->timestamp < b->timestamp || (a->timestamp == b->timestamp && *it < *next)) {
++            next = it;
+         }
+-    };
++    }
++    return next;
++}
+ 
+-    while (true) {
+-        // Empty the action queue
+-        Action cur_action;
+-        while (timer_context.action_queue.try_dequeue(cur_action)) {
+-            process_timer_action(cur_action);
++bool ultramodern::timeline_parts::timers_next_deadline(RDRAM_ARG uint64_t& deadline) {
++    std::lock_guard lock{ timer_context.mutex };
++    if (timer_context.active.empty()) {
++        return false;
++    }
++    deadline = TO_PTR(OSTimer, *next_timer(PASS_RDRAM1))->timestamp;
++    return true;
++}
++
++void ultramodern::timeline_parts::timers_fire_due(RDRAM_ARG uint64_t ticks) {
++    std::lock_guard lock{ timer_context.mutex };
++    while (!timer_context.active.empty()) {
++        auto next = next_timer(PASS_RDRAM1);
++        OSTimer* timer = TO_PTR(OSTimer, *next);
++        if (timer->timestamp > ticks) {
++            return;
++        }
++        ultramodern::enqueue_external_message_src(timer->mq, timer->msg, false, ultramodern::EventMessageSource::Timer);
++        if (timer->interval != 0) {
++            // From its deadline, not the clock: a repeating timer keeps its beat.
++            timer->timestamp += timer->interval;
+         }
++        else {
++            timer_context.active.erase(next);
++        }
++    }
++}
+ 
+-        // If there's no timer to act on, wait for one to come in from the action queue
+-        while (active_timers.empty()) {
+-            timer_context.action_queue.wait_dequeue(cur_action);
+-            process_timer_action(cur_action);
++void timer_thread(RDRAM_ARG1) {
++    ultramodern::set_native_thread_name("Timer Thread");
++    ultramodern::set_native_thread_priority(ultramodern::ThreadPriority::VeryHigh);
++
++    std::unique_lock lock{ timer_context.mutex };
++    while (!timer_context.stopping) {
++        // If there's no timer to act on, wait for one. In deterministic mode the timeline runs them.
++        if (timer_context.active.empty() || virtual_clock.load()) {
++            timer_context.changed.wait(lock);
++            continue;
+         }
+ 
+-        // Get the timer that's closest to running out
+-        PTR(OSTimer) cur_timer_ = *active_timers.begin();
++        // The timer that's closest to running out.
++        auto next = next_timer(PASS_RDRAM1);
++        PTR(OSTimer) cur_timer_ = *next;
+         OSTimer* cur_timer = TO_PTR(OSTimer, cur_timer_);
+ 
+-        // Remove the timer from the queue (it may get readded if waiting is interrupted)
+-        active_timers.erase(cur_timer_);
+-
+-        // Determine how long to wait to reach the timer's timestamp
++        // Wait to reach the timer's timestamp, or for the timers to change (then look again).
+         auto wait_duration = ticks_to_timepoint(cur_timer->timestamp) - std::chrono::high_resolution_clock::now();
++        if (wait_duration.count() > 0) {
++            timer_context.changed.wait_for(lock, wait_duration);
++            continue;
++        }
+ 
+-        // Wait for either the duration to complete or a new action to come through
+-        if (wait_duration.count() >= 0 && timer_context.action_queue.wait_dequeue_timed(cur_action, wait_duration)) {
+-            // Timer was interrupted by a new action 
+-            // Add the current timer back to the queue (done first in case the action is to remove this timer)
+-            active_timers.insert(cur_timer_);
+-            // Process the new action
+-            process_timer_action(cur_action);
++        // The timer ran out, so send the timer's message to its message queue
++        ultramodern::enqueue_external_message_src(cur_timer->mq, cur_timer->msg, false, ultramodern::EventMessageSource::Timer);
++        // If the timer has a specified interval then reload it with that value
++        if (cur_timer->interval != 0) {
++            cur_timer->timestamp = cur_timer->interval + time_now();
+         }
+         else {
+-            // Waiting for the timer completed, so send the timer's message to its message queue
+-            ultramodern::enqueue_external_message_src(cur_timer->mq, cur_timer->msg, false, ultramodern::EventMessageSource::Timer);
+-            // If the timer has a specified interval then reload it with that value
+-            if (cur_timer->interval != 0) {
+-                cur_timer->timestamp = cur_timer->interval + time_now();
+-                active_timers.insert(cur_timer_);
+-            }
++            timer_context.active.erase(next);
+         }
+     }
+ }
+ 
+ void ultramodern::init_timers(RDRAM_ARG1) {
+     timer_context.thread = std::thread{ timer_thread, PASS_RDRAM1 };
+-    timer_context.thread.detach();
++}
++
++void ultramodern::join_timer_thread() {
++    {
++        std::lock_guard lock{ timer_context.mutex };
++        timer_context.stopping = true;
++    }
++    timer_context.changed.notify_all();
++    if (timer_context.thread.joinable()) {
++        timer_context.thread.join();
++    }
+ }
+ 
+ uint32_t ultramodern::get_speed_multiplier() {
+@@ -180,30 +241,68 @@ extern "C" void osSetTime(OSTime t) {
+ 
+ extern "C" int osSetTimer(RDRAM_ARG PTR(OSTimer) t_, OSTime countdown, OSTime interval, PTR(OSMesgQueue) mq, OSMesg msg) {
+     OSTimer* t = TO_PTR(OSTimer, t_);
++    std::lock_guard lock{ timer_context.mutex };
+ 
+     // Determine the time when this timer will trigger off
+     if (countdown == 0) {
+         // Set the timestamp based on the interval
+-        t->timestamp = interval + time_now();
+-    } else {
+-        t->timestamp = countdown + time_now();
++        countdown = interval;
+     }
++    t->timestamp = countdown + time_now();
+     t->interval = interval;
+     t->mq = mq;
+     t->msg = msg;
+ 
+-    timer_context.action_queue.enqueue(AddTimerAction{ t_ });
++    if (std::find(timer_context.active.begin(), timer_context.active.end(), t_) == timer_context.active.end()) {
++        timer_context.active.push_back(t_);
++    }
++    timer_context.changed.notify_all();
+ 
+     return 0;
+ }
+ 
+ extern "C" int osStopTimer(RDRAM_ARG PTR(OSTimer) t_) {
+-    timer_context.action_queue.enqueue(RemoveTimerAction{ t_ });
++    std::lock_guard lock{ timer_context.mutex };
++    const auto found = std::find(timer_context.active.begin(), timer_context.active.end(), t_);
++    if (found != timer_context.active.end()) {
++        timer_context.active.erase(found);
++        timer_context.changed.notify_all();
++    }
+ 
+-    // TODO don't blindly return 0 here; requires some response from the timer thread to know what the returned value was
++    // TODO libultra returns -1 for a timer that isn't running; 0 as before, so games see no change.
+     return 0;
+ }
+ 
++// --- Save states (save_states.hpp) ---
++
++int32_t ultramodern::save_states::timer_actions_pending() {
++    // osSetTimer and osStopTimer change the timers themselves (under the lock), so nothing waits.
++    return 0;
++}
++
++void ultramodern::save_states::lock_timers() {
++    timer_context.mutex.lock();
++}
++
++void ultramodern::save_states::unlock_timers() {
++    timer_context.changed.notify_all();
++    timer_context.mutex.unlock();
++}
++
++ultramodern::save_states::TimerState ultramodern::save_states::get_timer_state() {
++    return TimerState{ peek_time_now(), ostime_offset, timer_context.active };
++}
++
++void ultramodern::save_states::set_timer_state(const TimerState& state) {
++    // The clock goes on from the state's time: the offset that makes time_now() the state's now.
++    clock_offset = (int64_t)duration_to_ticks(std::chrono::high_resolution_clock::now() - start_time) - (int64_t)state.now;
++    if (virtual_clock.load()) {
++        virtual_now = state.now;
++    }
++    ostime_offset = state.ostime_offset;
++    timer_context.active = state.active;
++}
++
+ #ifdef _WIN32
+ 
+ // The implementations of std::chrono::sleep_until and sleep_for were affected by changing the system clock backwards in older versions

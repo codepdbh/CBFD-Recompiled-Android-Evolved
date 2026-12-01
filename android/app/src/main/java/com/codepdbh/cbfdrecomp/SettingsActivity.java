@@ -31,14 +31,14 @@ import java.nio.charset.StandardCharsets;
 
 /**
  * The game's settings for a phone, in plain words. It edits the same files the game's own
- * menus do (general.json, graphics.json and sound.json in ConkerRecompiled/), which the game
+ * menus do in ConkerRecompiled/, which the game
  * reads when it starts.
  */
 public class SettingsActivity extends Activity {
     private static final String TAG = "ConkerRecomp";
     private static final int ORANGE = 0xFFF08A24;
 
-    private JSONObject general, graphics, sound;
+    private JSONObject general, graphics, sound, camera, mouseGyro;
     private float density;
     private TextView driverName;
     private static final int PICK_DRIVER = 31;
@@ -64,6 +64,8 @@ public class SettingsActivity extends Activity {
         general = read("general.json");
         graphics = read("graphics.json");
         sound = read("sound.json");
+        camera = read("camera.json");
+        mouseGyro = read("mouse_gyro.json");
         setContentView(build());
     }
 
@@ -86,6 +88,8 @@ public class SettingsActivity extends Activity {
         write("general.json", general);
         write("graphics.json", graphics);
         write("sound.json", sound);
+        write("camera.json", camera);
+        write("mouse_gyro.json", mouseGyro);
     }
 
     // Once, the Balanced preset rather than the desktop's defaults (full resolution, MSAA and the
@@ -279,8 +283,10 @@ public class SettingsActivity extends Activity {
 
         // Sound.
         card = card(left, "Sonido");
-        card.addView(slider("Volumen", sound.optInt("main_volume", 100), 0, 100, "%",
-            value -> put(sound, "main_volume", value)));
+        card.addView(volumeSlider("Volumen general", "main_volume"));
+        card.addView(volumeSlider("Música", "music_volume"));
+        card.addView(volumeSlider("Efectos de sonido", "effects_volume"));
+        card.addView(volumeSlider("Voces", "speech_volume"));
 
         // Touch controls.
         card = card(right, "Controles táctiles");
@@ -303,11 +309,12 @@ public class SettingsActivity extends Activity {
             "Al mantener R para mirar, gira e inclina el teléfono para apuntar.",
             general.optString("android_phone_gyro", "On").equals("On"),
             on -> put(general, "android_phone_gyro", on ? "On" : "Off")));
-        card.addView(slider("Sensibilidad al mover el teléfono", general.optInt("gyro_sensitivity", 25), 5, 100, "%",
-            value -> put(general, "gyro_sensitivity", value)));
+        card.addView(slider("Sensibilidad al mover el teléfono",
+            mouseGyro.optInt("gyro_sensitivity", general.optInt("gyro_sensitivity", 25)), 0, 100, "%",
+            value -> put(mouseGyro, "gyro_sensitivity", value)));
         card.addView(toggle("Invertir arriba/abajo al apuntar con el teléfono", null,
-            general.optString("look_gyro_invert", "None").equals("InvertY"),
-            on -> put(general, "look_gyro_invert", on ? "InvertY" : "None")));
+            mouseGyro.optString("look_gyro_invert", general.optString("look_gyro_invert", "None")).equals("InvertY"),
+            on -> put(mouseGyro, "look_gyro_invert", on ? "InvertY" : "None")));
         card.addView(toggle("Vibrar con el juego",
             "El teléfono vibra con los golpes y explosiones, como el Rumble Pak.",
             general.optString("android_phone_rumble", "On").equals("On"),
@@ -316,8 +323,8 @@ public class SettingsActivity extends Activity {
             value -> put(general, "rumble_strength", value)));
         card.addView(toggle("Cámara con R: arriba mira abajo",
             "Como en el juego original: al mirar con R, empujar el stick arriba mira hacia abajo.",
-            general.optString("look_stick_invert", "InvertY").equals("InvertY"),
-            on -> put(general, "look_stick_invert", on ? "InvertY" : "None")));
+            camera.optString("look_stick_invert", general.optString("look_stick_invert", "InvertY")).equals("InvertY"),
+            on -> put(camera, "look_stick_invert", on ? "InvertY" : "None")));
 
         return page;
     }
@@ -641,6 +648,10 @@ public class SettingsActivity extends Activity {
         } catch (Exception e) {
             Log.w(TAG, "Couldn't set " + key, e);
         }
+    }
+
+    private View volumeSlider(String label, String key) {
+        return slider(label, sound.optInt(key, 100), 0, 100, "%", value -> put(sound, key, value));
     }
 
     static JSONObject read(String name) {

@@ -18,6 +18,9 @@
 
 #include "recompui/config.h"
 #include "recompui/recompui.h"
+#include "ultramodern/ultramodern.hpp"
+
+#include "../conker.hpp"
 
 namespace plume {
     bool isAndroidDeviceLost(); // plume.patch
@@ -129,6 +132,7 @@ namespace {
     };
     std::mutex pending_mutex;
     std::vector<PendingOption> pending_options;
+    std::atomic<int> pending_state_slot{0}; // Positive to save, negative to load.
 
     std::string jstring_text(JNIEnv* env, jstring text) {
         const char* chars = env->GetStringUTFChars(text, nullptr);
@@ -139,6 +143,17 @@ namespace {
 }
 
 void conker_android_apply_pending_options() {
+    const int state_slot = pending_state_slot.exchange(0);
+    if (state_slot != 0 && ultramodern::is_game_started() &&
+        conker::save_states::select_slot(std::abs(state_slot))) {
+        if (state_slot > 0) {
+            conker::save_states::save();
+        }
+        else {
+            conker::save_states::load();
+        }
+    }
+
     std::vector<PendingOption> options;
     {
         std::lock_guard lock{pending_mutex};
@@ -173,6 +188,18 @@ void conker_android_apply_pending_options() {
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[android] couldn't save %s: %s\n", id.c_str(), e.what());
         }
+    }
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_codepdbh_cbfdrecomp_PauseMenu_nativeStateSlotCount(JNIEnv*, jclass) {
+    return conker::save_states::slot_count;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_codepdbh_cbfdrecomp_PauseMenu_nativeRequestState(JNIEnv*, jclass, jint slot, jboolean load) {
+    if (slot > 0 && slot <= conker::save_states::slot_count) {
+        pending_state_slot.store(load ? -slot : slot);
     }
 }
 

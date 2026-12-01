@@ -76,20 +76,22 @@ Todo queda en **`Memoria interna/ConkerRecompiled/`**
 ConkerRecompiled/
 ├── rom.z64                  ← la ROM que elegiste (el juego la verifica y guarda una copia)
 ├── conker.n64.us.1.0.z64    ← la copia verificada que usa el juego
-├── mods/                    ← aquí van los mods (.nrm) y los packs de texturas (.rtz)
+├── mods/                    ← mods (.nrm) y packs de texturas (.rtz, .htc, .hts)
 ├── saves/                   ← tus partidas guardadas
 │   └── copias/              ← las "copias de partida" del menú de pausa
+├── savestates/              ← los estados guardados desde el menú de pausa
 ├── general.json, graphics.json, sound.json, controls.json   ← ajustes
 ├── touch_layout.json        ← posición y tamaño de los botones táctiles
 └── assets/, .rt64/, ...     ← archivos internos del juego (no los toques)
 ```
 
 **Para hacer una copia de seguridad de tus partidas,** copia la carpeta
-`ConkerRecompiled/saves` a otro lugar.
+`ConkerRecompiled/saves` a otro lugar. Los estados se respaldan copiando
+`ConkerRecompiled/savestates`.
 
 ## Mods (opcional)
 
-Los mods son archivos `.nrm`, y los packs de texturas, `.rtz`. Dos formas de instalarlos:
+Los mods son archivos `.nrm`. Los packs de texturas pueden ser `.rtz`, `.htc` o `.hts`.
 
 - **Desde el juego (recomendado):** en la pantalla de inicio toca **Mods →
   Añadir** y selecciona los archivos. Se activan solos.
@@ -106,9 +108,12 @@ Mods incluidos:
 
 ### Texturas HD
 
-Los packs de texturas de RT64 (`.rtz`) se instalan como cualquier mod. Los packs
-hechos para GLideN64 (un archivo `.htc`) se convierten en un PC con Python
-(`pip install pillow`):
+Instala los packs de RT64 (`.rtz`) y los de GLideN64 (`.htc` o `.hts`) desde
+**Mods → Añadir**. Con un pack de GLideN64, el primer arranque tarda más
+mientras el juego lo convierte.
+
+Para reducir el tamaño de las texturas de un pack `.htc`, conviértelo en un PC
+con Python (`pip install pillow`):
 
 ```
 python tools/htc_to_rtz.py CONKER.BFD_HIRESTEXTURES.htc conker_hires_textures.rtz --max-size 1024
@@ -149,13 +154,15 @@ con el driver falla, la pantalla de inicio te ofrece volver al **Driver del sist
 ## Menú de pausa (☰)
 
 Continuar, copias de partida, mover los botones, menú avanzado y salir al inicio,
-más ajustes rápidos: calidad gráfica, cuadros por segundo, volumen, transparencia
-de los botones, giroscopio y vibración.
+más ajustes rápidos de calidad gráfica, cuadros por segundo, transparencia,
+giroscopio y vibración. El sonido tiene controles separados de volumen general,
+música, efectos y voces, además de los modos estéreo, mono y auriculares.
 
 **Copias de partida:** guardan tu **último guardado del juego** (el del último
-checkpoint) en uno de 3 espacios, y al cargar una el juego se reinicia en ella.
-No son estados instantáneos como en un emulador: este port no se puede congelar
-en un segundo cualquiera.
+checkpoint) en uno de 3 espacios. Al cargar una, el juego se reinicia en ella.
+
+**Guardar estado** y **Cargar estado** te permiten retomar la partida desde el
+momento en que guardaste el estado, en cualquiera de las nueve ranuras.
 
 ## Si algo va mal
 

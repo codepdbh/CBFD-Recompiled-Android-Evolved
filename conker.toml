@@ -145,6 +145,39 @@ func = "func_100095A0"
 before_vram = 0x100095D0
 text = "{ extern void osAiGetLength_recomp(uint8_t*, recomp_context*); osAiGetLength_recomp(rdram, ctx); ctx->r3 = ctx->r2; }"
 
+# func_10008CE8 (start a song on a sequence player) busy-waits for the audio thread
+# to stop the player, which on the N64 preempts it; here the loop has to yield for the
+# audio thread to run (issue #66). A hook at the head of each of its two wait loops,
+# before the n_alCSPGetState call (host/src/ultra_extras.cpp, conker_spin_wait_pass).
+[[patches.hook]]
+func = "func_10008CE8"
+before_vram = 0x10008D44
+text = "{ extern void conker_spin_wait_pass(uint8_t*, recomp_context*); conker_spin_wait_pass(rdram, ctx); }"
+
+[[patches.hook]]
+func = "func_10008CE8"
+before_vram = 0x10008D98
+text = "{ extern void conker_spin_wait_pass(uint8_t*, recomp_context*); conker_spin_wait_pass(rdram, ctx); }"
+
+# A song just started reads as stopped until the audio thread takes it up, and the music manager
+# took such a player for free while it played on (issue #66). So it reads as playing until then
+# (host/src/ultra_extras.cpp): marked when func_10008CE8 starts the song, the mark cleared when
+# func_10008F24 stops the player, and func_1000853C (a player's state) answers "playing" meanwhile.
+[[patches.hook]]
+func = "func_10008CE8"
+before_vram = 0x10008EC4
+text = "{ extern void conker_song_started(uint8_t*, recomp_context*); conker_song_started(rdram, ctx); }"
+
+[[patches.hook]]
+func = "func_1000853C"
+before_vram = 0x10008560
+text = "{ extern void conker_song_state(uint8_t*, recomp_context*); conker_song_state(rdram, ctx); }"
+
+[[patches.hook]]
+func = "func_10008F24"
+before_vram = 0x10008F24
+text = "{ extern void conker_song_stopped(uint8_t*, recomp_context*); conker_song_stopped(rdram, ctx); }"
+
 # func_1000480C: Rare's PIO copy from cartridge ROM (used by the ROM loader
 # func_10004514). It polls PI_STATUS, then reads the cartridge word by word
 # through (osRomBase | addr | 0xA0000000).
@@ -317,10 +350,68 @@ func = "func_15130A9C"
 before_vram = 0x15130D08
 text = "{ extern void conker_widen_sprite_cull_right(uint8_t*, recomp_context*); conker_widen_sprite_cull_right(rdram, ctx); }"
 
+# The tickly bees write their depth, so the sunflower drawn after them is hidden behind a bee nearer the camera
+# (host/src/render_fixes.cpp, issue #101): func_15168118 draws a bee with func_15095760 (0x15168640, back at
+# 0x15168648), which stores its G_SETPRIMDEPTH at 0x15095878.
+[[patches.hook]]
+func = "func_15168118"
+before_vram = 0x15168640
+text = "{ extern void conker_bee_begin(uint8_t*, recomp_context*); conker_bee_begin(rdram, ctx); }"
+
+[[patches.hook]]
+func = "func_15168118"
+before_vram = 0x15168648
+text = "{ extern void conker_bee_end(uint8_t*, recomp_context*); conker_bee_end(rdram, ctx); }"
+
+[[patches.hook]]
+func = "func_15095760"
+before_vram = 0x15095878
+text = "{ extern void conker_bee_depth(uint8_t*, recomp_context*); conker_bee_depth(rdram, ctx); }"
+
+# The same for the pieces func_15095D34 draws (the tickly bees, speech bubbles; issue #101): func_15095B08
+# sets a piece's "on screen" flag only where its rectangle overlaps the camera's 4:3 bounds. At 0x15095C70
+# $f8 is the left bound, at 0x15095C84 $f10 the right one (host/src/widescreen.cpp).
+[[patches.hook]]
+func = "func_15095B08"
+before_vram = 0x15095C70
+text = "{ extern void conker_widen_piece_cull_left(uint8_t*, recomp_context*); conker_widen_piece_cull_left(rdram, ctx); }"
+
+[[patches.hook]]
+func = "func_15095B08"
+before_vram = 0x15095C84
+text = "{ extern void conker_widen_piece_cull_right(uint8_t*, recomp_context*); conker_widen_piece_cull_right(rdram, ctx); }"
+
 [[patches.hook]]
 func = "func_15130A9C"
 before_vram = 0x15131168
 text = "{ extern void conker_emit_sprite_texrect(uint8_t*, recomp_context*); conker_emit_sprite_texrect(rdram, ctx); goto L_15131360; }"
+
+# Widescreen: the bullet holes and cracks on the screen (issue #138). func_150E76D0 puts each against a side of
+# the 4:3 screen; it's moved out to the window's edge: the left one's x at $sp + 0x54, the right one's in $f18
+# (stored there in the branch's delay slot).
+[[patches.hook]]
+func = "func_150E76D0"
+before_vram = 0x150E789C
+text = "{ extern void conker_widen_left_hole(uint8_t*, recomp_context*); conker_widen_left_hole(rdram, ctx); }"
+
+[[patches.hook]]
+func = "func_150E76D0"
+before_vram = 0x150E7880
+text = "{ extern void conker_widen_right_hole(uint8_t*, recomp_context*); conker_widen_right_hole(rdram, ctx); }"
+
+# func_15154D80's overlay pieces (the holes, the wasp hive turret's frame...): a piece against a side of the
+# 4:3 screen is stretched to the window's ($f14 its middle, $f18 its half width, at 0x15155100).
+[[patches.hook]]
+func = "func_15154D80"
+before_vram = 0x15155100
+text = "{ extern void conker_widen_overlay_piece(uint8_t*, recomp_context*); conker_widen_overlay_piece(rdram, ctx); }"
+
+# func_15154D80's rectangles (the holes) clamp their left edge at 0; once the rectangle is written ($t4 is 8
+# past it), it's rewritten as RT64's extended one.
+[[patches.hook]]
+func = "func_15154D80"
+before_vram = 0x15155470
+text = "{ extern void conker_emit_overlay_texrect(uint8_t*, recomp_context*); conker_emit_overlay_texrect(rdram, ctx); }"
 
 [[patches.hook]]
 func = "func_15130A9C"
@@ -334,6 +425,23 @@ text = "{ extern void conker_enable_extended_gbi(uint8_t*, recomp_context*); con
 func = "func_1501B22C"
 before_vram = 0x1501B308
 text = "{ extern void conker_widen_frustum(uint8_t*, recomp_context*); conker_widen_frustum(rdram, ctx); }"
+
+# Widescreen: func_151103C8 fills the camera's view with its background colour up to the scissor's
+# edge, which RT64 lines up with the window's, leaving a thin line at the right edge where nothing
+# covers it (the screens before the N64 logo). Just before the fill ($a3 its right edge), it ends a
+# pixel short (host/src/widescreen.cpp).
+[[patches.hook]]
+func = "func_151103C8"
+before_vram = 0x15110458
+text = "{ extern void conker_camera_background_fill(uint8_t*, recomp_context*); conker_camera_background_fill(rdram, ctx); }"
+
+# Camera: Field of View (host/src/field_of_view.cpp): func_1510B128 has just stored
+# the camera's horizontal and vertical fields of view ($v0 the camera, $s0 its offset);
+# the projection, frustum and culls are worked out from them after this.
+[[patches.hook]]
+func = "func_1510B128"
+before_vram = 0x1510B1A8
+text = "{ extern void conker_field_of_view(uint8_t*, recomp_context*); conker_field_of_view(rdram, ctx); }"
 
 # Widescreen: the scale the level's culls compare view-space x with is set for
 # the 4:3 view too. Widen it to the window (host/src/widescreen.cpp).
@@ -362,8 +470,8 @@ func = "func_15111AF4"
 before_vram = 0x15111BC4
 text = "{ extern void conker_widen_backdrop_sectors(uint8_t*, recomp_context*); conker_widen_backdrop_sectors(rdram, ctx); }"
 
-# Widescreen: the pause menu's blurred background, a saved copy of the 4:3 frame
-# drawn as tiles, is stretched over the whole width (host/src/widescreen.cpp).
+# Widescreen: a saved copy of the frame drawn as tiles is stretched over the whole
+# width, and the pause menu's is blurred by RT64 (host/src/widescreen.cpp).
 [[patches.hook]]
 func = "func_151D5E90"
 before_vram = 0x151D5E94
@@ -383,6 +491,47 @@ text = "{ extern void conker_frame_copy_begin(uint8_t*, recomp_context*); conker
 func = "func_151D6418"
 before_vram = 0x151D66E8
 text = "{ extern void conker_frame_copy_end(uint8_t*, recomp_context*); conker_frame_copy_end(rdram, ctx); }"
+
+# The Haybot's red view (Barn Boys, issue #138): func_151A5170 draws the frame back over itself in strips,
+# tinted, as the pause's copy above is drawn; stretched across the window the same way (host/src/widescreen.cpp).
+[[patches.hook]]
+func = "func_151A5170"
+before_vram = 0x151A5170
+text = "{ extern void conker_tint_copy_begin(uint8_t*, recomp_context*); conker_tint_copy_begin(rdram, ctx); }"
+
+[[patches.hook]]
+func = "func_151A5170"
+before_vram = 0x151A55A4
+text = "{ extern void conker_frame_copy_end(uint8_t*, recomp_context*); conker_frame_copy_end(rdram, ctx); }"
+
+# The pause's copy of the frame isn't blurred on the CPU by func_151D61B0 ($a0, the picture):
+# RT64 blurs its high resolution copy instead (host/src/widescreen.cpp).
+[[patches.hook]]
+func = "func_151D61B0"
+before_vram = 0x151D61B0
+text = "{ extern int conker_pause_skip_blur(uint8_t*, recomp_context*); if (conker_pause_skip_blur(rdram, ctx)) return; }"
+
+# It's War's black and white newspaper isn't greyed on the CPU by func_150AF790 (a frame effect, after the RDP
+# drew the frame): RT64 greys its picture instead (host/src/grey_frame.cpp, issue #162).
+[[patches.hook]]
+func = "func_150AF790"
+before_vram = 0x150AF790
+text = "{ extern int conker_grey_skip_cpu(uint8_t*, recomp_context*); if (conker_grey_skip_cpu(rdram, ctx)) return; }"
+
+# Graphics: Conker's Detail: each game frame func_1502C6E8 picks every object's model by how far
+# it is from the camera; at 0x1502C92C the level is picked ($v1) and not yet compared with the
+# object's last, and Conker's is set to 0, his most detailed (host/src/model_detail.cpp).
+[[patches.hook]]
+func = "func_1502C6E8"
+before_vram = 0x1502C92C
+text = "{ extern void conker_model_detail(uint8_t*, recomp_context*); conker_model_detail(rdram, ctx); }"
+
+# Shadow smoothing: func_15184368 moves a shadow's light point 0.3 of the way to the nearest light each time; at
+# 0x15184658 that step has just been loaded into $f14, and it's made smaller (host/src/shadow_smoothing.cpp).
+[[patches.hook]]
+func = "func_15184368"
+before_vram = 0x15184658
+text = "{ extern void conker_shadow_light_step(uint8_t*, recomp_context*); conker_shadow_light_step(rdram, ctx); }"
 
 # Frame interpolation: each game object's drawing (func_1502CCFC) is wrapped in an
 # RT64 matrix group naming the object, so RT64 pairs its matrices with the same
@@ -421,6 +570,18 @@ func = "func_15180580"
 before_vram = 0x151814F4
 text = "{ extern void conker_iris_end(uint8_t*, recomp_context*); conker_iris_end(rdram, ctx); }"
 
+# Widescreen: a split-screen view's tint (the fade after its wipe closes) is drawn as wide as the view
+# (host/src/widescreen.cpp).
+[[patches.hook]]
+func = "func_1517F08C"
+before_vram = 0x1517F08C
+text = "{ extern void conker_view_tint_begin(uint8_t*, recomp_context*); conker_view_tint_begin(rdram, ctx); }"
+
+[[patches.hook]]
+func = "func_1517F08C"
+before_vram = 0x1517F398
+text = "{ extern void conker_view_tint_end(uint8_t*, recomp_context*); conker_view_tint_end(rdram, ctx); }"
+
 # The look mode (hold R): gyro and mouse, and smooth or direct response for each input
 # (host/src/look_aim.cpp). The first three can turn the stick's axes around, the fourth is
 # before the pitch clamp so the game's limits apply to the mouse and gyro too, and the last is
@@ -440,6 +601,22 @@ func = "func_15120158"
 before_vram = 0x15120A98
 text = "{ extern void conker_look_stick_pitch(uint8_t*, recomp_context*); conker_look_stick_pitch(rdram, ctx); }"
 
+# In some states (0x9, 0x15, 0x26, 0x37-0x3B, and while flag 2 of the camera's + 0x5F0 is set) the
+# look mode doesn't keep its yaw: it works it out each frame from the way Conker faces (his object's
+# + 0x7A) less an aiming angle the stick turns (a 16-bit angle at + 0x12 of the camera's + 0x3D4;
+# scaled by 0.35 on the second path). These two mark each path (0x15120908 and 0x15120978, their
+# first instruction), so the mouse and gyro turn that angle too (issue #61: the dual SMGs' aim
+# sprang back to the middle).
+[[patches.hook]]
+func = "func_15120158"
+before_vram = 0x15120908
+text = "{ extern void conker_look_yaw_from_facing(uint8_t*, recomp_context*); conker_look_yaw_from_facing(rdram, ctx); }"
+
+[[patches.hook]]
+func = "func_15120158"
+before_vram = 0x15120978
+text = "{ extern void conker_look_yaw_from_facing_scaled(uint8_t*, recomp_context*); conker_look_yaw_from_facing_scaled(rdram, ctx); }"
+
 [[patches.hook]]
 func = "func_15120158"
 before_vram = 0x15120B44
@@ -449,6 +626,52 @@ text = "{ extern void conker_look_targets(uint8_t*, recomp_context*); conker_loo
 func = "func_15120158"
 before_vram = 0x15120E8C
 text = "{ extern void conker_look_currents(uint8_t*, recomp_context*); conker_look_currents(rdram, ctx); }"
+
+# The second aiming mode (func_15126378: aiming that doesn't go through the look mode, e.g. the
+# sniper scope, the magnum and throwables) reads the stick itself, into its own yaw and pitch ($t0 + 0x174 and
+# + 0x178). Every path meets at 0x15126EA0 with the turn in $f14 (yaw, subtracted) and $f12
+# (pitch, added), just before they're applied: the look mode's Invert Stick setting turns them
+# around there too (host/src/look_aim.cpp).
+[[patches.hook]]
+func = "func_15126378"
+before_vram = 0x15126EA0
+text = "{ extern void conker_aim_stick(uint8_t*, recomp_context*); conker_aim_stick(rdram, ctx); }"
+
+# Aiming: Swap Sticks with the sniper scope (issue #84, host/src/look_aim.cpp): the scope zooms with C-Up and C-Down,
+# its buttons loaded into $t3 by 0x15127054; with Swap Sticks those are walking, and the zoom goes by D-pad Up and Down.
+[[patches.hook]]
+func = "func_15126378"
+before_vram = 0x15127054
+text = "{ extern void conker_scope_zoom(uint8_t*, recomp_context*); conker_scope_zoom(rdram, ctx); }"
+
+# The same: Conker's movement (func_1504CB98) has just put the held buttons through the C-buttons it walks by ($a0
+# by 0x1504DD1C), C-Left and C-Right alone while scoped; with Swap Sticks all four go through.
+[[patches.hook]]
+func = "func_1504CB98"
+before_vram = 0x1504DD1C
+text = "{ extern void conker_scope_walk(uint8_t*, recomp_context*); conker_scope_walk(rdram, ctx); }"
+
+# Camera: Invert Turning and Turning Speed (host/src/look_aim.cpp). func_1512D390 turns the
+# follow camera with C-Left and C-Right (by default also the right stick). It stores the direction,
+# 1 or -1, at $s0 + 0x6B0 (0x1512D3E8 or 0x1512D3EC); both paths meet at 0x1512D3F0, before the
+# turn speeds up that way. The frame's turn, in degrees, is then handed to func_1508EF80 in $f18
+# while a button is held (moved to $a2 at 0x1512D4C4) and in $f4 while it glides to a stop (at
+# 0x1512D53C). Only the camera turns there, so multiplayer's strafing (the same buttons, in the
+# movement code) is left as it is.
+[[patches.hook]]
+func = "func_1512D390"
+before_vram = 0x1512D3F0
+text = "{ extern void conker_camera_turn_invert(uint8_t*, recomp_context*); conker_camera_turn_invert(rdram, ctx); }"
+
+[[patches.hook]]
+func = "func_1512D390"
+before_vram = 0x1512D4C4
+text = "{ extern void conker_camera_turn_speed_held(uint8_t*, recomp_context*); conker_camera_turn_speed_held(rdram, ctx); }"
+
+[[patches.hook]]
+func = "func_1512D390"
+before_vram = 0x1512D53C
+text = "{ extern void conker_camera_turn_speed_released(uint8_t*, recomp_context*); conker_camera_turn_speed_released(rdram, ctx); }"
 
 # Mouse camera: a free orbit camera (host/src/mouse_camera.cpp). func_1512D390 is the
 # C-buttons' turning, which runs while the follow camera does ($s0 is the camera until
@@ -470,10 +693,58 @@ func = "func_151284C4"
 before_vram = 0x151284C8
 text = "{ extern void conker_mouse_camera(uint8_t*, recomp_context*); conker_mouse_camera(rdram, ctx); }"
 
+# Aiming: Swap Sticks with the shotgun (host/src/look_aim.cpp, issue #84): after R alone's movement in Conker's
+# state 0x3B (func_15063E84 returned, $s0 Conker), R alone shows the laser sight as R and Z do.
+[[patches.hook]]
+func = "func_15065A5C"
+before_vram = 0x15069028
+text = "{ extern void conker_shotgun_laser(uint8_t*, recomp_context*); conker_shotgun_laser(rdram, ctx); }"
+
+# And R alone's walk in state 0x3B (func_15064B94 picked 0x224 in $v1) is R and Z's (0x31B), with the gun up.
+[[patches.hook]]
+func = "func_15064B94"
+before_vram = 0x150651FC
+text = "{ extern void conker_shotgun_laser_walk(uint8_t*, recomp_context*); conker_shotgun_laser_walk(rdram, ctx); }"
+
+# Aiming: Lock-On (host/src/look_aim.cpp): func_15063A38 turns the aim by the stick, or toward an enemy
+# with func_150639BC while +0x84 of $a0's +0x31C is set ($t1, tested at 0x15063A80). With the setting
+# Off the flag reads as clear.
+[[patches.hook]]
+func = "func_15063A38"
+before_vram = 0x15063A80
+text = "{ extern void conker_aim_lock_on(uint8_t*, recomp_context*); conker_aim_lock_on(rdram, ctx); }"
+
+# The bank's slow motion leaps (host/src/mouse_camera.cpp, issue #85): the view's eye is raised in a leap
+# (conker_leap_view_lift, in the func_1512C490 hook below) and lowered back as func_15122C5C, the follow
+# camera's update, starts, once $s0 is the camera (0x15122C64), before it copies the view's eye back
+# into the eye wanted (conker_leap_view_restore).
+[[patches.hook]]
+func = "func_15122C5C"
+before_vram = 0x15122C6C
+text = "{ extern void conker_leap_view_restore(uint8_t*, recomp_context*); conker_leap_view_restore(rdram, ctx); }"
+
 [[patches.hook]]
 func = "func_15120158"
 before_vram = 0x1512015C
 text = "{ extern void conker_mouse_camera_look_mode(uint8_t*, recomp_context*); conker_mouse_camera_look_mode(rdram, ctx); }"
+
+# Mouse camera: func_1512C490 (in func_151284C4) has copied the look-at point and the eye into
+# the view's (+0x2E0, +0x2EC; $s0 the camera). Tilted up past where the eye stops, the view's
+# look-at point is raised to aim higher from the same eye (issue #70). While aiming with Aiming: Swap
+# Sticks, the view is turned to the aim's direction, so walking doesn't turn it (issue #84,
+# host/src/look_aim.cpp). In the bank's slow motion leaps, the view's eye is raised (issue #85).
+[[patches.hook]]
+func = "func_1512C490"
+before_vram = 0x1512C640
+text = "{ extern void conker_mouse_camera_aim(uint8_t*, recomp_context*); conker_mouse_camera_aim(rdram, ctx); extern void conker_look_view(uint8_t*, recomp_context*); conker_look_view(rdram, ctx); extern void conker_leap_view_lift(uint8_t*, recomp_context*); conker_leap_view_lift(rdram, ctx); }"
+
+# Motion blur (func_151D6778, Conker drunk): a frame it's drawn in is drawn without frames between it
+# and the next, so the blur blends with a whole frame's ghost as on the N64 (host/src/widescreen.cpp,
+# issue #77).
+[[patches.hook]]
+func = "func_151D6778"
+before_vram = 0x151D677C
+text = "{ extern void conker_motion_blur(uint8_t*, recomp_context*); conker_motion_blur(rdram, ctx); }"
 
 # Clear the frame to black before drawing it. func_1510FEA0 (starts each frame's display
 # list) clears the depth buffer, then clears the colour buffer only while D_800BE635 is
@@ -493,6 +764,26 @@ func = "func_151408A4"
 before_vram = 0x15140DB4
 text = "{ extern void conker_light_glow_depth(uint8_t*, recomp_context*); conker_light_glow_depth(rdram, ctx); }"
 
+# Light glows at the widescreen edges: func_151408A4 also hides a glow whose light is
+# outside the camera's 4:3 left and right bounds. Widen them like the sprite cull
+# (host/src/widescreen.cpp).
+[[patches.hook]]
+func = "func_151408A4"
+before_vram = 0x15140988
+text = "{ extern void conker_widen_light_glow_left(uint8_t*, recomp_context*); conker_widen_light_glow_left(rdram, ctx); }"
+
+[[patches.hook]]
+func = "func_151408A4"
+before_vram = 0x151409A0
+text = "{ extern void conker_widen_light_glow_right(uint8_t*, recomp_context*); conker_widen_light_glow_right(rdram, ctx); }"
+
+# The follow camera's depth row (host/src/render_fixes.cpp): on the harness (netplay), func_1512AD54 reads a row
+# of the depth buffer the renderer doesn't write back; it's made the farthest depth first, for every player's camera.
+[[patches.hook]]
+func = "func_1512AD54"
+before_vram = 0x1512AD58
+text = "{ extern void conker_camera_depth_row(uint8_t*, recomp_context*); conker_camera_depth_row(rdram, ctx); }"
+
 # TEMP-DEBUG: switches for the game's mid-frame depth-buffer copies (host/src/render_fixes.cpp).
 [[patches.hook]]
 func = "func_1510B9D0"
@@ -503,3 +794,165 @@ text = "{ extern void conker_depth_copy_camera(uint8_t*, recomp_context*); conke
 func = "func_151742EC"
 before_vram = 0x1517432C
 text = "{ extern void conker_depth_copy_probes(uint8_t*, recomp_context*); conker_depth_copy_probes(rdram, ctx); }"
+
+# Speech bubbles past the screen's left edge (func_15095D34 draws each piece of one; issue #59). The
+# game clamps a rectangle at 0 and moves its texture on, which cut the bubble at the 4:3 edge in
+# widescreen. The piece is drawn shifted right, so nothing is clamped, then moved back as RT64's
+# extended rectangle (host/src/widescreen.cpp). Its extended GBI is enabled early in the frame, in
+# place of the pipe sync func_1501A490 writes for each camera's pass (func_15019464 at 0x150194F8,
+# $v0 just after that sync and the scissor); func_1501878C at 0x15018920 starts the frame's list.
+[[patches.hook]]
+func = "func_1501878C"
+before_vram = 0x15018920
+text = "{ extern void conker_frame_dl_begin(uint8_t*, recomp_context*); conker_frame_dl_begin(rdram, ctx); }"
+
+# Room in the frame's display lists (host/src/render_fixes.cpp, issue #98): func_15015E80 allocates
+# the two lists with half their budget again, for the frame interpolation's matrix groups and the
+# objects widescreen draws beside the 4:3 frame, and sets the limit the game stops drawing objects
+# at from the lists' own size (it took the distance between them, which can be far more). A list
+# run past its end overwrote the next heap block, and the game crashed freeing the level's blocks.
+[[patches.hook]]
+func = "func_15015E80"
+before_vram = 0x15015ED0
+text = "{ extern void conker_display_list_size_first(uint8_t*, recomp_context*); conker_display_list_size_first(rdram, ctx); }"
+
+[[patches.hook]]
+func = "func_15015E80"
+before_vram = 0x15015F00
+text = "{ extern void conker_display_list_size_second(uint8_t*, recomp_context*); conker_display_list_size_second(rdram, ctx); }"
+
+[[patches.hook]]
+func = "func_15015E80"
+before_vram = 0x15015F28
+text = "{ extern void conker_display_list_limit(uint8_t*, recomp_context*); conker_display_list_limit(rdram, ctx); }"
+
+# Cutscene Aspect Ratio at 4:3 (host/src/cutscene_aspect.cpp): at the end of the frame's display
+# list, just before func_1501878C writes its full sync ($s1 points to the list's pointer), a call to
+# a list of our own that draws black bars over the picture beyond the 4:3 frame.
+[[patches.hook]]
+func = "func_1501878C"
+before_vram = 0x15018C8C
+text = "{ extern void conker_frame_dl_end(uint8_t*, recomp_context*); conker_frame_dl_end(rdram, ctx); }"
+
+[[patches.hook]]
+func = "func_15019464"
+before_vram = 0x150194F8
+text = "{ extern void conker_camera_pass_sync(uint8_t*, recomp_context*); conker_camera_pass_sync(rdram, ctx); }"
+
+# A sprite piece under a pixel across (host/src/render_fixes.cpp): its width ($f0) and height ($f2) are
+# loaded, and are made a pixel before func_15095D34 divides by them, as a crash was.
+[[patches.hook]]
+func = "func_15095D34"
+before_vram = 0x15095D58
+text = "{ extern void conker_sprite_piece_size(uint8_t*, recomp_context*); conker_sprite_piece_size(rdram, ctx); }"
+
+# After the piece's left edge is loaded ($f12, D_800D2C78; its right edge is that plus a width),
+# and where both of its returns meet ($v0 the end of what it wrote).
+[[patches.hook]]
+func = "func_15095D34"
+before_vram = 0x15095D5C
+text = "{ extern void conker_bubble_begin(uint8_t*, recomp_context*); conker_bubble_begin(rdram, ctx); }"
+
+[[patches.hook]]
+func = "func_15095D34"
+before_vram = 0x15096294
+text = "{ extern void conker_bubble_end(uint8_t*, recomp_context*); conker_bubble_end(rdram, ctx); }"
+
+# Player 1's cash (host/src/local_achievements.cpp): the end's million unlocks What a Day, and each change is
+# logged (what the game's money piles give, for an achievement for collecting them all).
+[[patches.hook]]
+func = "func_15085710"
+before_vram = 0x15085710
+text = "{ extern void conker_stat_change(uint8_t*, recomp_context*); conker_stat_change(rdram, ctx); }"
+
+# A multiplayer match over (host/src/achievement_play.cpp, issue #171): func_151E53E8 (0 for a match played out, else
+# left) ends it, its shots counted, and goes on to who won.
+[[patches.hook]]
+func = "func_151E53E8"
+before_vram = 0x151E53E8
+text = "{ extern void conker_match_decided(uint8_t*, recomp_context*); conker_match_decided(rdram, ctx); }"
+
+# Sound: the Music, Sound Effects and Speech volumes (host/src/sound_volumes.cpp). __n_vsVol's
+# voice states ($a0) are the sequence players', the music's; a voice's volume is scaled as it's set,
+# by the Music or Sound Effects volume.
+[[patches.hook]]
+func = "__n_vsVol"
+before_vram = 0x1001B200
+text = "{ extern void conker_music_note_volume(uint8_t*, recomp_context*); conker_music_note_volume(rdram, ctx); }"
+
+[[patches.hook]]
+func = "n_alSynStartVoiceParams"
+before_vram = 0x1001E170
+text = "{ extern void conker_voice_start_volume(uint8_t*, recomp_context*); conker_voice_start_volume(rdram, ctx); }"
+
+[[patches.hook]]
+func = "n_alSynSetVol"
+before_vram = 0x1001C910
+text = "{ extern void conker_voice_set_volume(uint8_t*, recomp_context*); conker_voice_set_volume(rdram, ctx); }"
+
+# The streamed speech (the MP3 player): its volume (D_800E0D8E), just read into $t9 and $t6 to work
+# out the left and right levels, scaled by the Speech volume.
+[[patches.hook]]
+func = "func_151F2E88"
+before_vram = 0x151F366C
+text = "{ extern int32_t conker_stream_volume(uint8_t*, int32_t); ctx->r25 = conker_stream_volume(rdram, (int32_t)ctx->r25); }"
+
+[[patches.hook]]
+func = "func_151F2E88"
+before_vram = 0x151F36E4
+text = "{ extern int32_t conker_stream_volume(uint8_t*, int32_t); ctx->r14 = conker_stream_volume(rdram, (int32_t)ctx->r14); }"
+
+# Remember Cheat Codes (issue #166): func_151EEFF0 has just cleared the cheats' bits (D_800E9D00) as the game
+# boots, and the codes kept are put back (host/src/cheat_codes.cpp).
+[[patches.hook]]
+func = "func_151EEFF0"
+before_vram = 0x151EEFF8
+text = "{ extern void conker_cheat_codes_boot(uint8_t*, recomp_context*); conker_cheat_codes_boot(rdram, ctx); }"
+
+# Sound: when the Music or Sound Effects volume changes, the playing voices are set to it as the
+# synthesizer starts its next audio frame (host/src/sound_volumes.cpp).
+[[patches.hook]]
+func = "n_alAudioFrame"
+before_vram = 0x10019498
+text = "{ extern void conker_audio_frame(uint8_t*, recomp_context*); conker_audio_frame(rdram, ctx); }"
+
+# The 3D HUD's models at the window's sides (issue #138, the tank's timer): func_1508FD38 has just drawn them ($s0
+# where it started, $v0 its end), and one to a side is moved out to the window's edge (host/src/widescreen.cpp).
+[[patches.hook]]
+func = "func_150198FC"
+before_vram = 0x15019B70
+text = "{ extern void conker_hud_models_to_sides(uint8_t*, recomp_context*); conker_hud_models_to_sides(rdram, ctx); }"
+
+# Multiplayer Characters: more bots in a multiplayer game (host/src/more_bots.cpp). As the game starts, its 8MB
+# layout (the heap's end) for 16 characters; the most characters in the Deathmatch and Tank bot menu ($s4, just
+# loaded from its table) and in the team games' ($s3 and $a1, just loaded from their map's record); and the rank
+# names past 12th, the HUD's (two ways) and the pause and match-end scores'.
+[[patches.hook]]
+func = "func_10003BD0"
+before_vram = 0x10003BD0
+text = "{ extern void conker_more_bots_memory(uint8_t*, recomp_context*); conker_more_bots_memory(rdram, ctx); }"
+
+[[patches.hook]]
+func = "func_151E1214"
+before_vram = 0x151E1350
+text = "{ extern void conker_more_bots_row(uint8_t*, recomp_context*); conker_more_bots_row(rdram, ctx); }"
+
+[[patches.hook]]
+func = "func_151E1744"
+before_vram = 0x151E18E4
+text = "{ extern void conker_more_bots_teams(uint8_t*, recomp_context*); conker_more_bots_teams(rdram, ctx); }"
+
+[[patches.hook]]
+func = "func_150918EC"
+before_vram = 0x1509201C
+text = "{ extern void conker_more_bots_rank_name(uint8_t*, recomp_context*); conker_more_bots_rank_name(rdram, ctx); }"
+
+[[patches.hook]]
+func = "func_150918EC"
+before_vram = 0x15092FF0
+text = "{ extern void conker_more_bots_rank_name_other(uint8_t*, recomp_context*); conker_more_bots_rank_name_other(rdram, ctx); }"
+
+[[patches.hook]]
+func = "func_151EA15C"
+before_vram = 0x151EABC0
+text = "{ extern void conker_more_bots_score_rank_name(uint8_t*, recomp_context*); conker_more_bots_score_rank_name(rdram, ctx); }"
